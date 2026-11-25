@@ -20,12 +20,105 @@ if (!rawDatabaseUrl) {
 const dbUrl = new URL(rawDatabaseUrl);
 dbUrl.searchParams.delete("sslmode");
 
+// Values are per application process; account for every production and
+// staging replica when budgeting connections to their shared database.
+function readPoolInteger(name, defaultValue, min, max) {
+  const raw = process.env[name];
+  if (raw === undefined) return defaultValue;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+// Allowed: DB_POOL_MAX 1-10 clients; DB_POOL_IDLE_TIMEOUT_MS 1000-300000;
+// DB_POOL_CONNECTION_TIMEOUT_MS 100-60000. Timeouts are milliseconds.
 const pool = new Pool({
   connectionString: dbUrl.toString(),
+  max: readPoolInteger("DB_POOL_MAX", 3, 1, 10),
+  idleTimeoutMillis: readPoolInteger("DB_POOL_IDLE_TIMEOUT_MS", 10000, 1000, 300000),
+  connectionTimeoutMillis: readPoolInteger("DB_POOL_CONNECTION_TIMEOUT_MS", 5000, 100, 60000),
   ssl: {
     rejectUnauthorized: false
   }
 });
+pool.on("error", () => {
+  console.error("Unexpected idle database connection error.");
+});
+
+// A checked-out client is never reusable while its transaction outcome is
+// uncertain. Track transaction commands even when a helper performs COMMIT.
+function trackTransactionClient(client) {
+  let transactionState = "idle";
+  let discard = false;
+  let released = false;
+  const query = client.query.bind(client);
+  const release = client.release.bind(client);
+  const trackedQuery = async (...args) => {
+    const command = typeof args[0] === "string" ? args[0].trim().toUpperCase() : "";
+    try {
+      const result = await query(...args);
+      if (command === "BEGIN") transactionState = "active";
+      if (command === "COMMIT" || command === "ROLLBACK") transactionState = "idle";
+      return result;
+    } catch (error) {
+      const code = String(error?.code || "");
+      if (command === "BEGIN" || command === "COMMIT" || command === "ROLLBACK") {
+        transactionState = "uncertain";
+        discard = true;
+      } else if (!/^[0-9A-Z]{5}$/.test(code) || code === "EPIPE" || code.startsWith("08") || code.startsWith("57P0")) {
+        discard = true;
+      }
+      throw error;
+    }
+  };
+  const trackedRelease = () => {
+    if (released) return;
+    released = true;
+    release(discard || transactionState !== "idle" ? new Error("Unsafe database client") : undefined);
+  };
+  const rollbackAfterError = async () => {
+    if (transactionState !== "active") return;
+    try {
+      await trackedQuery("ROLLBACK");
+    } catch (_error) {
+      console.error("Database transaction rollback failed; connection discarded.");
+    }
+  };
+  return new Proxy(client, {
+    get(target, property) {
+      if (property === "query") return trackedQuery;
+      if (property === "release") return trackedRelease;
+      if (property === "rollbackAfterError") return rollbackAfterError;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
+
+// Keep checkout failures separate from transaction handling: no client exists
+// to roll back or release when acquisition fails. Do not log driver details.
+async function acquireRouteClient(res) {
+  try {
+    return trackTransactionClient(await pool.connect());
+  } catch (_error) {
+    console.error("Database connection acquisition failed.");
+    res.status(503).json({ ok: false, message: "Database temporarily unavailable." });
+    return null;
+  }
+}
+
+async function acquireSyncClient() {
+  try {
+    return trackTransactionClient(await pool.connect());
+  } catch (_error) {
+    throw new Error("Database connection acquisition failed.");
+  }
+}
 
 const app = express();
 
@@ -445,7 +538,7 @@ async function processQuillSyncMutation(userId, deviceId, mutation) {
     };
   }
 
-  const client = await pool.connect();
+  const client = await acquireSyncClient();
 
   try {
     await client.query("BEGIN");
@@ -716,11 +809,7 @@ async function processQuillSyncMutation(userId, deviceId, mutation) {
       result: resultJson
     };
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (_rollbackError) {
-      // The original database error is more useful to log.
-    }
+    await client?.rollbackAfterError();
 
     throw error;
   } finally {
@@ -765,7 +854,7 @@ async function processMiniEditorSyncMutation(userId, deviceId, mutation) {
     return { mutationId, status: "error", code: "SYNC_EXISTING_VERSION_REQUIRED", message: "An update or delete mutation requires an existing server version." };
   }
 
-  const client = await pool.connect();
+  const client = await acquireSyncClient();
 
   try {
     await client.query("BEGIN");
@@ -1012,11 +1101,7 @@ async function processMiniEditorSyncMutation(userId, deviceId, mutation) {
       result: resultJson
     };
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (_rollbackError) {
-      // The original database error is more useful to log.
-    }
+    await client?.rollbackAfterError();
     throw error;
   } finally {
     client.release();
@@ -1114,7 +1199,7 @@ async function processStudySyncMutation(userId, deviceId, mutation) {
     };
   }
 
-  const client = await pool.connect();
+  const client = await acquireSyncClient();
 
   try {
     await client.query("BEGIN");
@@ -1352,7 +1437,7 @@ async function processStudySyncMutation(userId, deviceId, mutation) {
         });
 
         if (conflictCase) {
-          return completeStudySyncConflict(client, {
+          return await completeStudySyncConflict(client, {
             userId,
             mutationId,
             message: latestStudy
@@ -1426,7 +1511,7 @@ async function processStudySyncMutation(userId, deviceId, mutation) {
           });
 
           if (conflictCase) {
-            return completeStudySyncConflict(client, {
+            return await completeStudySyncConflict(client, {
               userId,
               mutationId,
               message: "This Study changed before it could be deleted.",
@@ -1526,11 +1611,7 @@ async function processStudySyncMutation(userId, deviceId, mutation) {
       result: resultJson
     };
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (_rollbackError) {
-      // Preserve the original database error for logging.
-    }
+    await client?.rollbackAfterError();
 
     throw error;
   } finally {
@@ -1650,7 +1731,7 @@ async function processStudyCategorySyncMutation(
   }
 
   const client =
-    await pool.connect();
+    await acquireSyncClient();
 
   try {
     await client.query("BEGIN");
@@ -2115,11 +2196,7 @@ async function processStudyCategorySyncMutation(
       result: resultJson
     };
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (_rollbackError) {
-      // Preserve the original database error for logging.
-    }
+    await client?.rollbackAfterError();
 
     throw error;
   } finally {
@@ -2805,7 +2882,7 @@ app.post("/api/sync/mutations", requireAuth(), async (req, res) => {
 
     return res.json({ ok: true, results });
   } catch (error) {
-    console.error("Sync mutations error:", error);
+    console.error("Sync mutations error:");
     return res.status(500).json({
       ok: false,
       message: "Failed to synchronize local changes"
@@ -2991,7 +3068,8 @@ app.post("/api/study-conflict-cases/:caseId/operations", requireAuth(), async (r
     keepBothTitle: normalizeOptionalText(req.body?.keepBothTitle) || null,
     mergedStudy: req.body?.mergedStudy || null
   };
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     await client.query("BEGIN");
@@ -3166,15 +3244,11 @@ app.post("/api/study-conflict-cases/:caseId/operations", requireAuth(), async (r
     await client.query("COMMIT");
     return res.json({ ok: true, duplicate: false, operationId, result, resultingCaseVersion });
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (_rollbackError) {
-      // Preserve the original operation error.
-    }
+    await client?.rollbackAfterError();
     if (error?.code === "STUDY_CONFLICT_REMOTE_CHANGED" || error?.code === "STUDY_CONFLICT_CATEGORY_INVALID") {
       return res.status(409).json({ ok: false, code: error.code, message: error.message });
     }
-    console.error("Resolve Study conflict error:", error);
+    console.error("Resolve Study conflict error:");
     return res.status(500).json({ ok: false, message: "Failed to resolve Study conflict." });
   } finally {
     client.release();
@@ -3488,7 +3562,8 @@ app.delete("/api/my-notes/:pageKey", requireAuth(), async (req, res) => {
   const userId = req.auth.userId;
   const quillVersion = normalizeOptionalExpectedVersion(req.query.quillVersion);
   const miniEditorVersion = normalizeOptionalExpectedVersion(req.query.miniEditorVersion);
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     if (Number.isNaN(quillVersion) || Number.isNaN(miniEditorVersion)) {
@@ -3561,8 +3636,8 @@ app.delete("/api/my-notes/:pageKey", requireAuth(), async (req, res) => {
       message: "Note deleted successfully from all tables"
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Delete full note error:", error);
+    await client?.rollbackAfterError();
+    console.error("Delete full note error:");
     res.status(500).json({ ok: false, message: "Failed to delete note" });
   } finally {
     client.release();
@@ -4144,7 +4219,8 @@ app.post("/api/study-categories", requireAuth(), async (req, res) => {
       });
     }
 
-    client = await pool.connect();
+    client = await acquireRouteClient(res);
+    if (!client) return;
     await client.query("BEGIN");
 
     const inserted = await client.query(
@@ -4205,14 +4281,8 @@ app.post("/api/study-categories", requireAuth(), async (req, res) => {
       category: mapCategoryRow(categoryRow)
     });
   } catch (error) {
-    if (client) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (_rollbackError) {
-        // Retain the original request error.
-      }
-    }
-    console.error("Create study category error:", error);
+    await client?.rollbackAfterError();
+    console.error("Create study category error:");
     res.status(500).json({
       ok: false,
       message: "Failed to save category"
@@ -4252,7 +4322,8 @@ app.put("/api/study-categories/:id", requireAuth(), async (req, res) => {
       "Reload Categories before changing this category so the current version can be verified."
     )) return;
 
-    client = await pool.connect();
+    client = await acquireRouteClient(res);
+    if (!client) return;
     await client.query("BEGIN");
 
     const result = await client.query(
@@ -4312,14 +4383,8 @@ app.put("/api/study-categories/:id", requireAuth(), async (req, res) => {
     await client.query("COMMIT");
     res.json({ ok: true, category: updated });
   } catch (error) {
-    if (client) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (_rollbackError) {
-        // Retain the original request error.
-      }
-    }
-    console.error("Update study category error:", error);
+    await client?.rollbackAfterError();
+    console.error("Update study category error:");
     res.status(500).json({
       ok: false,
       message: "Failed to update category"
@@ -4330,7 +4395,8 @@ app.put("/api/study-categories/:id", requireAuth(), async (req, res) => {
 });
 
 app.delete("/api/study-categories/:id", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -4429,8 +4495,8 @@ app.delete("/api/study-categories/:id", requireAuth(), async (req, res) => {
       message: "Category deleted"
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Delete study category error:", error);
+    await client?.rollbackAfterError();
+    console.error("Delete study category error:");
 
     res.status(500).json({
       ok: false,
@@ -4751,7 +4817,8 @@ app.get("/api/study-tags/:id/scriptures", requireAuth(), async (req, res) => {
 });
 
 app.post("/api/study-tags/:id/scriptures", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -4852,7 +4919,7 @@ app.post("/api/study-tags/:id/scriptures", requireAuth(), async (req, res) => {
       scripture: mapTagScriptureRow(relationship)
     });
   } catch (error) {
-    await client.query("ROLLBACK");
+    await client?.rollbackAfterError();
 
     if (error.code === "23505") {
       return res.status(409).json({
@@ -4862,7 +4929,7 @@ app.post("/api/study-tags/:id/scriptures", requireAuth(), async (req, res) => {
       });
     }
 
-    console.error("Add tag Scripture error:", error);
+    console.error("Add tag Scripture error:");
     return res.status(500).json({
       ok: false,
       message: "Failed to add Scripture to tag"
@@ -4873,7 +4940,8 @@ app.post("/api/study-tags/:id/scriptures", requireAuth(), async (req, res) => {
 });
 
 app.put("/api/study-tags/:id/scriptures/reorder", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -5001,8 +5069,8 @@ app.put("/api/study-tags/:id/scriptures/reorder", requireAuth(), async (req, res
       }))
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Reorder tag Scriptures error:", error);
+    await client?.rollbackAfterError();
+    console.error("Reorder tag Scriptures error:");
     return res.status(500).json({
       ok: false,
       message: "Failed to reorder tag Scriptures"
@@ -5013,7 +5081,8 @@ app.put("/api/study-tags/:id/scriptures/reorder", requireAuth(), async (req, res
 });
 
 app.put("/api/study-tags/:id/scriptures/:relationshipId", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -5148,7 +5217,7 @@ app.put("/api/study-tags/:id/scriptures/:relationshipId", requireAuth(), async (
       scripture: mapTagScriptureRow(relationship)
     });
   } catch (error) {
-    await client.query("ROLLBACK");
+    await client?.rollbackAfterError();
 
     if (error.code === "23505") {
       return res.status(409).json({
@@ -5158,7 +5227,7 @@ app.put("/api/study-tags/:id/scriptures/:relationshipId", requireAuth(), async (
       });
     }
 
-    console.error("Update tag Scripture error:", error);
+    console.error("Update tag Scripture error:");
     return res.status(500).json({
       ok: false,
       message: "Failed to update tag Scripture"
@@ -5591,7 +5660,8 @@ app.get("/api/studies/:id", requireAuth(), async (req, res) => {
 });
 
 app.post("/api/studies", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -5612,7 +5682,7 @@ app.post("/api/studies", requireAuth(), async (req, res) => {
       });
     }
 
-    if (!(await categoryBelongsToUser(userId, categoryId))) {
+    if (!(await categoryBelongsToUser(userId, categoryId, client))) {
       return res.status(400).json({
         ok: false,
         message: "Selected category is not available"
@@ -5719,8 +5789,8 @@ app.post("/api/studies", requireAuth(), async (req, res) => {
       study
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Create study error:", error);
+    await client?.rollbackAfterError();
+    console.error("Create study error:");
 
     res.status(500).json({
       ok: false,
@@ -5732,7 +5802,8 @@ app.post("/api/studies", requireAuth(), async (req, res) => {
 });
 
 app.put("/api/studies/:id", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -5766,7 +5837,7 @@ app.put("/api/studies/:id", requireAuth(), async (req, res) => {
       });
     }
 
-    if (!(await categoryBelongsToUser(userId, categoryId))) {
+    if (!(await categoryBelongsToUser(userId, categoryId, client))) {
       return res.status(400).json({
         ok: false,
         message: "Selected category is not available"
@@ -5884,8 +5955,8 @@ app.put("/api/studies/:id", requireAuth(), async (req, res) => {
       study
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Update study error:", error);
+    await client?.rollbackAfterError();
+    console.error("Update study error:");
 
     res.status(500).json({
       ok: false,
@@ -5897,7 +5968,8 @@ app.put("/api/studies/:id", requireAuth(), async (req, res) => {
 });
 
 app.delete("/api/studies/:id", requireAuth(), async (req, res) => {
-  const client = await pool.connect();
+  const client = await acquireRouteClient(res);
+  if (!client) return;
 
   try {
     const userId = req.auth.userId;
@@ -5971,12 +6043,8 @@ app.delete("/api/studies/:id", requireAuth(), async (req, res) => {
       message: "Study deleted"
     });
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (_rollbackError) {
-      // Retain the original request error.
-    }
-    console.error("Delete study error:", error);
+    await client?.rollbackAfterError();
+    console.error("Delete study error:");
 
     res.status(500).json({
       ok: false,
