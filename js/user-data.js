@@ -49,6 +49,18 @@ window.UserData = (() => {
   let catchUpPromise = null;
   let catchUpTimer = null;
   const studyConflictProfileWriteQueues = new Map();
+  let studyIdentityGeneration = 0;
+  let observedStudyOwner = "";
+  const verifiedStudyResponses = new WeakMap();
+  window.addEventListener("auth-state-changed", (event) => {
+    const detail = event.detail || {};
+    const owner = detail.signedIn === true && detail.logoutPending !== true
+      ? String(detail.userId || getLiveAuthenticatedUserId() || "") : "";
+    if (owner !== observedStudyOwner) {
+      observedStudyOwner = owner;
+      studyIdentityGeneration += 1;
+    }
+  });
 
   function now() {
     return Date.now();
@@ -113,6 +125,51 @@ window.UserData = (() => {
     const userId = clerkObj?.user?.id;
 
     return userId ? String(userId) : "";
+  }
+
+  async function studyOwnerFetch(userId, url, options = {}) {
+    const owner = String(userId || "");
+    const generation = studyIdentityGeneration;
+    if (!owner || getLiveAuthenticatedUserId() !== owner) throw new Error("The Study owner changed before the request.");
+    await requireAuthorizedStudyOwner(owner);
+    if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) throw new Error("The Study owner changed before the request.");
+    const response = await fetch(url, {
+      ...options,
+      headers: { ...(options.headers || {}), "X-Study-Expected-Owner": owner }
+    });
+    if (response.headers?.get("X-Study-Authenticated-Owner") !== owner || getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) {
+      const error = new Error("The server Study owner does not match this device.");
+      error.code = "STUDY_OWNER_MISMATCH";
+      throw error;
+    }
+    await requireAuthorizedStudyOwner(owner);
+    if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) throw new Error("The Study owner changed during the request.");
+    const path = new URL(url, window.location.href).pathname;
+    const studyPath = path.match(/^\/api\/studies(?:\/([0-9a-f-]+))?$/i);
+    if (response.ok && studyPath) {
+      const readJson = response.json.bind(response);
+      response.json = async () => {
+        const body = await readJson();
+        await requireAuthorizedStudyOwner(owner);
+        if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) throw new Error("The Study owner changed during the response.");
+        const studies = Array.isArray(body?.studies) ? body.studies : body?.study ? [body.study] : [];
+        for (const study of studies) {
+          assertServerStudyOwner(study, owner, studyPath[1] || "");
+          verifiedStudyResponses.set(study, { owner, generation, snapshot: cloneLocalValue(study) });
+        }
+        return body;
+      };
+    }
+    return response;
+  }
+
+  function assertServerStudyOwner(study, owner, expectedStudyId = "") {
+    if (!study || String(study.userId || "") !== String(owner || "") ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(study.id || "")) ||
+        (expectedStudyId && String(study.id) !== String(expectedStudyId))) {
+      throw new Error("The server returned a Study for a different owner or Study.");
+    }
+    return study;
   }
 
   async function rememberVerifiedAuthenticatedUser(userId) {
@@ -771,12 +828,20 @@ window.UserData = (() => {
     if (!studyId) {
       return null;
     }
+    assertServerStudyOwner(serverStudy, verifiedUserId, studyId);
+    await requireAuthorizedStudyOwner(verifiedUserId);
 
     const existing =
       await db.getStudy(
         verifiedUserId,
         studyId
       );
+
+    if (existing && !isUsableCachedStudy(existing, verifiedUserId)) {
+      const proof = verifiedStudyResponses.get(serverStudy);
+      if (!proof || proof.owner !== verifiedUserId || proof.generation !== studyIdentityGeneration) return null;
+      return refreshLegacyStudyAtomically(db, verifiedUserId, studyId, proof);
+    }
 
     const protectedLocalStatuses = new Set([
       "pending",
@@ -825,6 +890,7 @@ window.UserData = (() => {
       deleted: false
     };
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await db.putStudy(record);
     return record;
   }
@@ -837,6 +903,9 @@ window.UserData = (() => {
       Array.isArray(serverStudies)
         ? serverStudies
         : [];
+
+    studies.forEach((study) => assertServerStudyOwner(study, userId));
+    await requireAuthorizedStudyOwner(userId);
 
     const cached = [];
 
@@ -872,10 +941,13 @@ window.UserData = (() => {
       return null;
     }
 
-    return db.getStudy(
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    const result = await db.getStudy(
       verifiedUserId,
       verifiedStudyId
     );
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    return isUsableCachedStudy(result, verifiedUserId) && String(result.studyId || "") === verifiedStudyId ? result : null;
   }
 
   async function listCachedStudies(
@@ -889,9 +961,63 @@ window.UserData = (() => {
       return [];
     }
 
-    return db.listStudies(
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    const results = await db.listStudies(
       verifiedUserId
     );
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    return results.filter((record) => isUsableCachedStudy(record, verifiedUserId));
+  }
+
+  function isUsableCachedStudy(record, owner) {
+    if (!record || String(record.userId || "") !== String(owner || "")) return false;
+    const snapshots = [record.study, record.baseStudy, record.conflictRemote].filter(Boolean);
+    if (snapshots.some((item) => (item.userId && String(item.userId) !== String(owner)) ||
+        (item.id && String(item.id) !== String(record.studyId || "")))) return false;
+    // Legacy server-backed records without embedded ownership cannot be proven
+    // safe; retain them on disk. Local unsynced creations remain recoverable.
+    return Boolean(record.study?.userId || (Number(record.serverVersion) === 0 && ["pending", "sending"].includes(record.syncStatus)));
+  }
+
+  async function refreshLegacyStudyAtomically(db, owner, studyId, proof) {
+    assertServerStudyOwner(proof.snapshot, owner, studyId);
+    await requireAuthorizedStudyOwner(owner);
+    if (getLiveAuthenticatedUserId() !== owner || proof.generation !== studyIdentityGeneration) return null;
+    const database = await db.open();
+    await requireAuthorizedStudyOwner(owner);
+    if (getLiveAuthenticatedUserId() !== owner || proof.generation !== studyIdentityGeneration) return null;
+
+    // Check the Study and its outbox in one transaction so a concurrent local
+    // edit cannot be replaced between the clean-state check and the write.
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction([db.STORES.studies, db.STORES.outbox], "readwrite");
+      const studies = tx.objectStore(db.STORES.studies);
+      const currentRequest = studies.index("by_user_study").get([owner, studyId]);
+      const outboxRequest = tx.objectStore(db.STORES.outbox).index("by_user_entity").getAll([owner, ENTITY_STUDY, studyId]);
+      let current, outbox, result = null, currentReady = false, outboxReady = false;
+      const finishReads = () => {
+        if (!currentReady || !outboxReady) return;
+        const snapshots = [current?.study, current?.baseStudy, current?.conflictRemote].filter(Boolean);
+        const invalid = snapshots.some(item =>
+          (item.userId != null && item.userId !== "" && String(item.userId) !== owner) ||
+          (item.id != null && item.id !== "" && String(item.id) !== studyId));
+        if (getLiveAuthenticatedUserId() !== owner || proof.generation !== studyIdentityGeneration ||
+            !current || String(current.userId || "") !== owner || String(current.studyId || "") !== studyId ||
+            current.syncStatus !== "clean" || !(Number(current.serverVersion) > 0) || current.deleted ||
+            current.study?.userId || current.conflictRemote || current.conflictCaseId ||
+            invalid || outbox.length) return;
+        const snapshot = cloneLocalValue(proof.snapshot);
+        const version = Number(snapshot.version) || 0;
+        result = { ...current, userId: owner, studyId, study: snapshot, baseStudy: cloneLocalValue(snapshot),
+          baseVersion: version, serverVersion: version, serverUpdatedAt: snapshot.updatedAt || null,
+          localUpdatedAt: now(), syncStatus: "clean", conflictRemote: null, deleted: false };
+        studies.put(result);
+      };
+      currentRequest.onsuccess = () => { current = currentRequest.result; currentReady = true; finishReads(); };
+      outboxRequest.onsuccess = () => { outbox = outboxRequest.result || []; outboxReady = true; finishReads(); };
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = tx.onerror = () => reject(tx.error || new Error("Could not safely refresh the legacy Study cache."));
+    });
   }
 
   async function refreshStudyCacheFromServer() {
@@ -925,7 +1051,7 @@ window.UserData = (() => {
       };
     }
 
-    const response = await fetch(
+    const response = await studyOwnerFetch(userId,
       "/api/studies",
       {
         method: "GET",
@@ -1198,7 +1324,7 @@ window.UserData = (() => {
       };
     }
 
-    const response = await fetch(
+    const response = await studyOwnerFetch(userId,
       "/api/study-categories",
       {
         method: "GET",
@@ -1260,6 +1386,44 @@ window.UserData = (() => {
     }
 
     return profile;
+  }
+
+  // Study ownership is an authorization decision, not merely an IndexedDB key.
+  async function requireAuthorizedStudyOwner(userId) {
+    const owner = String(userId || "");
+    const authState = String(window.getCurrentAuthUIState?.() || "");
+    const live = String(getLiveAuthenticatedUserId() || "");
+    if (!owner || ["logout-pending", "signed-out-online", "signed-out-offline", "checking"].includes(authState) ||
+        (live && live !== owner) || (!live && authState !== "signed-in-offline")) {
+      throw new Error("A matching authorized Study owner is required.");
+    }
+    const db = requireUserOfflineDB();
+    let timeout;
+    let profile, pending, lastVerified;
+    try {
+      [profile, pending, lastVerified] = await Promise.race([
+        Promise.all([db.getProfile(owner), getPendingRemoteLogoutUserId(),
+          getLastVerifiedUserId()]),
+        new Promise((_, reject) => { timeout = window.setTimeout(() => {
+          const error = new Error("Study owner verification timed out.");
+          error.code = "STUDY_OWNER_VERIFICATION_TIMEOUT";
+          reject(error);
+        }, 3000); })
+      ]);
+    } finally {
+      window.clearTimeout(timeout);
+    }
+    const currentLive = String(getLiveAuthenticatedUserId() || "");
+    const currentState = String(window.getCurrentAuthUIState?.() || "");
+    if (pending || profile?.pendingRemoteLogout === true ||
+        ["logout-pending", "signed-out-online", "signed-out-offline", "checking"].includes(currentState) ||
+        (currentLive && currentLive !== owner) || (live && currentLive !== owner) ||
+        (!currentLive && currentState !== "signed-in-offline") ||
+        ((currentState === "signed-in-offline" || !currentLive) &&
+          (String(lastVerified || "") !== owner || String(profile?.userId || "") !== owner || !profile?.lastVerifiedAt))) {
+      throw new Error("A matching authorized Study owner is required.");
+    }
+    return owner;
   }
 
   async function getReusablePendingMutation(userId, entityType, entityKey) {
@@ -1338,7 +1502,9 @@ window.UserData = (() => {
       }
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(verifiedUserId);
+    await requireAuthorizedStudyOwner(verifiedUserId);
     return verifiedUserId;
   }
 
@@ -2970,6 +3136,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -3018,6 +3185,7 @@ window.UserData = (() => {
       deleted: false
     };
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await db.putStudy(record);
 
     const mutation =
@@ -3072,6 +3240,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -3163,6 +3332,7 @@ window.UserData = (() => {
       deleted: false
     };
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     const queued =
       await db.queueStudyMutationIfNoConflictAtomically({
         userId: verifiedUserId,
@@ -3222,6 +3392,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -3281,6 +3452,7 @@ window.UserData = (() => {
       deleted: true
     };
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     const queued =
       await db.queueStudyMutationIfNoConflictAtomically({
         userId: verifiedUserId,
@@ -3589,7 +3761,7 @@ window.UserData = (() => {
 
   async function fetchStudyConflictCases(userId = "") {
     const verifiedUserId = await requireLiveServerConflictUser(userId);
-    const response = await fetch("/api/study-conflict-cases", {
+    const response = await studyOwnerFetch(verifiedUserId, "/api/study-conflict-cases", {
       method: "GET",
       credentials: "include",
       cache: "no-store"
@@ -3618,7 +3790,7 @@ window.UserData = (() => {
       throw new Error("A Study conflict case ID is required.");
     }
 
-    const response = await fetch(
+    const response = await studyOwnerFetch(verifiedUserId,
       `/api/study-conflict-cases/${encodeURIComponent(normalizedCaseId)}`,
       { method: "GET", credentials: "include", cache: "no-store" }
     );
@@ -3679,7 +3851,9 @@ window.UserData = (() => {
   async function getCachedStudyConflictCases(userId) {
     const verifiedUserId = String(userId || "");
     if (!verifiedUserId) return [];
+    await requireAuthorizedStudyOwner(verifiedUserId);
     const profile = await requireUserOfflineDB().getProfile(verifiedUserId);
+    await requireAuthorizedStudyOwner(verifiedUserId);
     if (!profile || String(profile.userId || "") !== verifiedUserId) return [];
     return (Array.isArray(profile.studyConflictCases) ? profile.studyConflictCases : [])
       .map((conflictCase) => normalizeStudyConflictCase(conflictCase, verifiedUserId));
@@ -3702,7 +3876,7 @@ window.UserData = (() => {
       keepBothTitle: request?.keepBothTitle || undefined,
       mergedStudy: request?.mergedStudy ? cloneLocalValue(request.mergedStudy) : undefined
     };
-    const response = await fetch(
+    const response = await studyOwnerFetch(verifiedUserId,
       `/api/study-conflict-cases/${encodeURIComponent(normalizedCaseId)}/operations`,
       {
         method: "POST",
@@ -4241,6 +4415,8 @@ window.UserData = (() => {
     const serverStudy =
       result?.study || null;
 
+    assertServerStudyOwner(serverStudy, mutation.userId, mutation.entityKey);
+
     if (
       !serverStudy?.id ||
       String(serverStudy.id) !==
@@ -4530,7 +4706,7 @@ window.UserData = (() => {
       );
     }
 
-    const response = await fetch("/api/sync/mutations", {
+    const response = await studyOwnerFetch(mutation.userId, "/api/sync/mutations", {
       method: "POST",
       credentials: "include",
       cache: "no-store",
@@ -4690,6 +4866,15 @@ window.UserData = (() => {
       for (const originalMutation of pending) {
         if (!canTryServer()) {
           break;
+        }
+
+        if (originalMutation.entityType === ENTITY_STUDY) {
+          const record = await db.getStudy(liveUserId, originalMutation.entityKey);
+          if (!isUsableCachedStudy(record, liveUserId)) {
+            // Preserve both the suspect record and its outbox entry for review.
+            console.warn("A Study mutation was held because its cached ownership could not be verified.");
+            continue;
+          }
         }
 
         const mutation = {
@@ -4885,6 +5070,7 @@ window.UserData = (() => {
     if (!userId) {
       throw new Error("A live authenticated user is required to save a Study Desk draft.");
     }
+    await requireAuthorizedStudyOwner(userId);
 
     const draftKey = String(input.draftKey || "");
     if (!draftKey) {
@@ -4921,6 +5107,7 @@ window.UserData = (() => {
       syncStatus: "local-draft"
     };
 
+    await requireAuthorizedStudyOwner(userId);
     await db.putStudyDraft(record);
     return record;
   }
@@ -4981,11 +5168,13 @@ window.UserData = (() => {
   async function getConflictProtectedStudyDraft(userId, studyId) {
     const db = requireUserOfflineDB();
     const verifiedUserId = await requireTrustedStudyDraftUser(userId);
-    return getConflictProtectedStudyDraftForUser(
+    const draft = await getConflictProtectedStudyDraftForUser(
       db,
       verifiedUserId,
       String(studyId || "")
     );
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    return draft && String(draft.userId || "") === verifiedUserId ? draft : null;
   }
 
   async function saveNewerVersionProtectedStudyDraft(userId, input = {}) {
@@ -5012,20 +5201,29 @@ window.UserData = (() => {
   async function getNewerVersionProtectedStudyDraft(userId, studyId) {
     const db = requireUserOfflineDB();
     const verifiedUserId = await requireTrustedStudyDraftUser(userId);
-    return getNewerVersionProtectedStudyDraftForUser(db, verifiedUserId, String(studyId || ""));
+    const draft = await getNewerVersionProtectedStudyDraftForUser(db, verifiedUserId, String(studyId || ""));
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    return draft && String(draft.userId || "") === verifiedUserId ? draft : null;
   }
 
   async function getStudyConflictState(userId, studyId) {
     const db = requireUserOfflineDB();
     const verifiedUserId = await requireTrustedStudyDraftUser(userId);
     const verifiedStudyId = String(studyId || "");
-    return db.readStudyConflictBundle(verifiedUserId, verifiedStudyId);
+    const result = await db.readStudyConflictBundle(verifiedUserId, verifiedStudyId);
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    if (result?.record && !isUsableCachedStudy(result.record, verifiedUserId)) {
+      throw new Error("The cached Study ownership cannot be verified; its records have been preserved.");
+    }
+    return result;
   }
 
   async function listStudyConflictSummaries(userId) {
     const db = requireUserOfflineDB();
     const verifiedUserId = await requireTrustedStudyDraftUser(userId);
-    return db.listStudyConflictSummaries(verifiedUserId);
+    const result = await db.listStudyConflictSummaries(verifiedUserId);
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    return result.filter((summary) => !summary?.record || isUsableCachedStudy(summary.record, verifiedUserId));
   }
 
   async function getStudyDraft(draftKey) {
@@ -5036,7 +5234,10 @@ window.UserData = (() => {
       return null;
     }
 
-    return db.getStudyDraft(userId, String(draftKey));
+    await requireAuthorizedStudyOwner(userId);
+    const draft = await db.getStudyDraft(userId, String(draftKey));
+    await requireAuthorizedStudyOwner(userId);
+    return draft && String(draft.userId || "") === userId ? draft : null;
   }
 
   async function listStudyDrafts() {
@@ -5047,7 +5248,10 @@ window.UserData = (() => {
       return [];
     }
 
-    return db.listStudyDrafts(userId);
+    await requireAuthorizedStudyOwner(userId);
+    const drafts = await db.listStudyDrafts(userId);
+    await requireAuthorizedStudyOwner(userId);
+    return drafts.filter((draft) => String(draft?.userId || "") === userId);
   }
 
   async function deleteStudyDraft(draftKey) {
@@ -5058,6 +5262,7 @@ window.UserData = (() => {
       return;
     }
 
+    await requireAuthorizedStudyOwner(userId);
     await db.discardOrdinaryStudyDraftAtomically(
       userId,
       String(draftKey)
@@ -5084,9 +5289,10 @@ window.UserData = (() => {
     return cursor;
   }
 
-  async function getSyncCursor() {
+  async function getSyncCursor(expectedOwner = "") {
     const db = requireUserOfflineDB();
     const userId = getLiveAuthenticatedUserId();
+    if (expectedOwner && userId !== expectedOwner) throw new Error("The synchronization owner changed.");
 
     if (!userId) {
       return "0";
@@ -5095,6 +5301,7 @@ window.UserData = (() => {
     const record = await db.getMeta(
       getSyncCursorMetaKey(userId)
     );
+    if (expectedOwner && getLiveAuthenticatedUserId() !== expectedOwner) throw new Error("The synchronization owner changed.");
 
     if (
       record?.value === null ||
@@ -5111,9 +5318,10 @@ window.UserData = (() => {
     }
   }
 
-  async function setSyncCursor(nextSequence) {
+  async function setSyncCursor(nextSequence, expectedOwner = "") {
     const db = requireUserOfflineDB();
     const userId = getLiveAuthenticatedUserId();
+    if (expectedOwner && userId !== expectedOwner) throw new Error("The synchronization owner changed.");
 
     if (!userId) {
       throw new Error(
@@ -5124,7 +5332,8 @@ window.UserData = (() => {
     const nextCursor =
       normalizeSyncCursor(nextSequence);
     const currentCursor =
-      await getSyncCursor();
+      await getSyncCursor(expectedOwner);
+    if (expectedOwner && getLiveAuthenticatedUserId() !== expectedOwner) throw new Error("The synchronization owner changed.");
 
     /*
      * A device cursor is monotonic. Rewinding it can cause already-processed
@@ -5200,7 +5409,8 @@ window.UserData = (() => {
 
   async function fetchCurrentSyncEntity(
     entityType,
-    entityKey
+    entityKey,
+    ownerId
   ) {
     if (entityType === ENTITY_STUDY_CATEGORY) {
       /*
@@ -5208,7 +5418,7 @@ window.UserData = (() => {
        * than a single-Category endpoint. Match the requested ID within it.
        * An absent Category represents a remote deletion.
        */
-      const response = await fetch(
+      const response = await studyOwnerFetch(ownerId,
         "/api/study-categories",
         {
           method: "GET",
@@ -5270,7 +5480,7 @@ window.UserData = (() => {
       );
     }
 
-    const response = await fetch(
+    const response = await (entityType === ENTITY_STUDY ? studyOwnerFetch.bind(null, ownerId) : fetch)(
       url,
       {
         method: "GET",
@@ -5312,7 +5522,7 @@ window.UserData = (() => {
       return body?.page || null;
     }
 
-    return body?.study || null;
+    return assertServerStudyOwner(body?.study, ownerId, entityKey);
   }
 
   async function applyRemoteSyncEntity(
@@ -5439,7 +5649,8 @@ window.UserData = (() => {
     const serverEntity =
       await fetchCurrentSyncEntity(
         entityType,
-        entityKey
+        entityKey,
+        userId
       );
 
     /*
@@ -5592,14 +5803,15 @@ window.UserData = (() => {
 
   async function fetchSyncChangePage(
     after,
-    limit
+    limit,
+    ownerId
   ) {
     const params = new URLSearchParams({
       after: normalizeSyncCursor(after),
       limit: String(limit)
     });
 
-    const response = await fetch(
+    const response = await studyOwnerFetch(ownerId,
       `/api/sync/changes?${params.toString()}`,
       {
         method: "GET",
@@ -5631,6 +5843,12 @@ window.UserData = (() => {
   ) {
     const userId =
       getLiveAuthenticatedUserId();
+    const identityGeneration = studyIdentityGeneration;
+    const assertSyncOwner = () => {
+      if (!userId || getLiveAuthenticatedUserId() !== userId || studyIdentityGeneration !== identityGeneration) {
+        throw new Error("The synchronization owner changed.");
+      }
+    };
 
     if (!userId) {
       throw new Error(
@@ -5672,6 +5890,7 @@ window.UserData = (() => {
      * prevents a remote catch-up from replacing a device's pending local work.
      */
     await flushOutbox();
+    assertSyncOwner();
 
     const limit = Math.min(
       100,
@@ -5689,7 +5908,8 @@ window.UserData = (() => {
     );
 
     const startCursor =
-      await getSyncCursor();
+      await getSyncCursor(userId);
+    assertSyncOwner();
     let cursor = startCursor;
     let latestSequence = startCursor;
     let changesRead = 0;
@@ -5700,8 +5920,10 @@ window.UserData = (() => {
       const page =
         await fetchSyncChangePage(
           cursor,
-          limit
+          limit,
+          userId
         );
+      assertSyncOwner();
 
       pages += 1;
       latestSequence =
@@ -5745,11 +5967,13 @@ window.UserData = (() => {
       for (
         const change of newestByEntity.values()
       ) {
+        assertSyncOwner();
         const result =
           await applyRemoteSyncEntity(
             userId,
             change
           );
+        assertSyncOwner();
 
         if (!result.applied) {
           return {
@@ -5804,8 +6028,10 @@ window.UserData = (() => {
        */
       cursor =
         await setSyncCursor(
-          nextCursor
+          nextCursor,
+          userId
         );
+      assertSyncOwner();
 
       if (!page.hasMore) {
         break;
@@ -5892,6 +6118,9 @@ window.UserData = (() => {
     LAST_VERIFIED_USER_META_KEY,
     getDeviceId,
     getLiveAuthenticatedUserId,
+    studyOwnerFetch,
+    assertServerStudyOwner,
+    requireAuthorizedStudyOwner,
     rememberVerifiedAuthenticatedUser,
     rememberCurrentAuthenticatedUser,
     markLogoutPending,

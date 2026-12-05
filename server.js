@@ -137,6 +137,19 @@ app.use(clerkMiddleware({
   secretKey: process.env.CLERK_SECRET_KEY
 }));
 
+// Optional for older clients; updated Study clients bind requests to the
+// authenticated owner before any route handler performs database work.
+app.use((req, res, next) => {
+  if (!/^\/api\/(?:studies(?:\/|$)|study-(?:categories|tags|conflict-cases)(?:\/|$)|sync\/(?:mutations|changes)(?:\/|$))/.test(req.path)) return next();
+  const asserted = req.get("X-Study-Expected-Owner");
+  const authenticated = String(req.auth?.userId || "");
+  if (authenticated) res.set("X-Study-Authenticated-Owner", authenticated);
+  if (asserted !== undefined && (!authenticated || asserted !== authenticated)) {
+    return res.status(authenticated ? 403 : 401).json({ ok: false, code: "STUDY_OWNER_MISMATCH", message: "The authenticated Study owner does not match this request." });
+  }
+  return next();
+});
+
 // Helpers used by My Notes to keep Bible/book labels consistent across
 // records created by older and newer reader URLs.
 function getBibleAbbrFromPageUrl(pageUrl) {
