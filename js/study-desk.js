@@ -66,8 +66,10 @@
     localDraftKey: "",
     persistedStudyConflict: null,
     protectedStudyDraft: null,
+    retainedProtectedStudyDraft: null,
     newerVersionProtectedDraft: null,
     protectedStudyDraftError: "",
+    protectedStudyDraftReviewMessage: "",
     editorStudySource: null,
     durableConflictCases: new Map(),
     activeDurableConflictCaseId: "",
@@ -308,7 +310,9 @@
       ? state.protectedStudyDraft
         ? canUpdateProtectedDraft
           ? "Update the protected local draft without synchronizing it"
-          : "This protected draft can only be updated after reopening that draft."
+          : isLegacyProtectedDraft(state.protectedStudyDraft)
+            ? "This legacy protected draft is preserved read-only and cannot be updated in place."
+            : "This protected draft can only be updated after reopening that draft."
         : "Protect the latest local draft without synchronizing it"
       : "Save Study";
   }
@@ -321,6 +325,233 @@
     state.editorStudySource = source ? cloneStudyDraftData(source) : null;
   }
 
+  function studyDraftSnapshotFingerprint(data = {}) {
+    const tagIds = Array.isArray(data.tagIds)
+      ? data.tagIds
+      : Array.isArray(data.tags)
+        ? data.tags.map((tag) => tag?.id || tag).filter(Boolean)
+        : [];
+    return JSON.stringify({
+      title: String(data.title || ""),
+      speaker: String(data.speaker || ""),
+      location: String(data.location || ""),
+      studyDate: data.studyDate || null,
+      mainScripture: String(data.mainScripture || ""),
+      categoryId: data.categoryId || null,
+      tagIds,
+      linkedScriptures: Array.isArray(data.linkedScriptures) ? data.linkedScriptures : [],
+      contentHtml: String(data.contentHtml || "")
+    });
+  }
+
+  function isLegacyProtectedDraft(draft) {
+    return !String(draft?.protectedDraftId || "") ||
+      !Number.isInteger(Number(draft?.draftRevision));
+  }
+
+  function retainedProtectedDraftMatchesActiveStudy(draft, ownerId, studyId) {
+    return Boolean(
+      draft?.data &&
+      String(draft.purpose || "") === "study-conflict-protected" &&
+      String(draft.userId || "") === String(ownerId || "") &&
+      String(draft.studyId || "") === String(studyId || "")
+    );
+  }
+
+  function ensureRetainedProtectedDraftNotice() {
+    let notice = byId("study-retained-protected-draft-notice");
+    if (notice || !els.status?.parentElement) return notice;
+    notice = document.createElement("div");
+    notice.id = "study-retained-protected-draft-notice";
+    notice.className = "study-status is-success";
+    notice.setAttribute("role", "status");
+    notice.hidden = true;
+    els.status.insertAdjacentElement("afterend", notice);
+    return notice;
+  }
+
+  function clearRetainedProtectedDraftNotice() {
+    const notice = byId("study-retained-protected-draft-notice");
+    if (!notice) return;
+    notice.replaceChildren();
+    notice.hidden = true;
+  }
+
+  function isCurrentRetainedProtectedDraft(draft = state.retainedProtectedStudyDraft) {
+    const ownerId = String(state.loadedStudyUserId || window.UserData?.getLiveAuthenticatedUserId?.() || "");
+    const liveOwnerId = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+    const authState = getSharedStudyAuthState();
+    return retainedProtectedDraftMatchesActiveStudy(draft, ownerId, state.activeStudyId) &&
+      (!liveOwnerId || liveOwnerId === ownerId) &&
+      !["logout-pending", "signed-out-online", "signed-out-offline"].includes(authState) &&
+      !getActiveDurableConflictCase();
+  }
+
+  async function isTrustedRetainedDraftContext(draft, ownerId, studyId, editorGeneration, loadGeneration) {
+    const isCurrent = () => {
+      const live = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+      const auth = getSharedStudyAuthState();
+      return Boolean(ownerId && studyId &&
+        retainedProtectedDraftMatchesActiveStudy(draft, ownerId, studyId) &&
+        String(state.loadedStudyUserId || "") === ownerId &&
+        String(state.activeStudyId || "") === studyId &&
+        state.editorGeneration === editorGeneration && state.studyLoadGeneration === loadGeneration &&
+        (!live || live === ownerId) &&
+        !["logout-pending", "signed-out-online", "signed-out-offline"].includes(auth) &&
+        !getActiveDurableConflictCase());
+    };
+    if (!isCurrent()) return false;
+    try {
+      const live = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+      if (live) return live === ownerId && isCurrent();
+      if (!sharedAuthIsSignedInOffline() || !window.UserData?.getStoredProfile ||
+          !window.UserData?.getPendingRemoteLogoutUserId) return false;
+      const trustedOwner = String(await getTrustedStudyUserId() || "");
+      if (!isCurrent() || !sharedAuthIsSignedInOffline() || trustedOwner !== ownerId) return false;
+      const [profile, pendingLogout] = await Promise.all([
+        window.UserData.getStoredProfile(ownerId),
+        window.UserData.getPendingRemoteLogoutUserId()
+      ]);
+      if (!isCurrent() || !sharedAuthIsSignedInOffline() || !profile?.lastVerifiedAt ||
+          String(profile.userId || "") !== ownerId ||
+          profile.pendingRemoteLogout === true || pendingLogout) return false;
+      return String(await getTrustedStudyUserId() || "") === ownerId &&
+        isCurrent() && sharedAuthIsSignedInOffline();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function protectedDraftPlainText(draft) {
+    const data = draft?.data || {};
+    const html = document.createElement("div");
+    html.innerHTML = String(data.contentHtml || "");
+    const metadata = [
+      ["Title", data.title],
+      ["Speaker", data.speaker],
+      ["Location", data.location],
+      ["Date", data.studyDate],
+      ["Main Scripture", data.mainScripture]
+    ].filter(([, value]) => value).map(([label, value]) => `${label}: ${value}`);
+    const content = (html.textContent || "").replace(/\s+/g, " ").trim();
+    return [...metadata, content].filter(Boolean).join("\n\n");
+  }
+
+  function ensureRetainedProtectedDraftModal() {
+    let modal = byId("study-retained-protected-draft-modal");
+    if (modal) return modal;
+    modal = document.createElement("div");
+    modal.id = "study-retained-protected-draft-modal";
+    modal.className = "study-modal";
+    modal.hidden = true;
+    const panel = document.createElement("div");
+    panel.className = "study-modal-panel study-conflict-center-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", "study-retained-protected-draft-title");
+    modal.appendChild(panel);
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal) modal.hidden = true;
+    });
+    document.body.appendChild(modal);
+    return modal;
+  }
+
+  async function copyRetainedProtectedDraftText(text, button) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand("copy");
+        textarea.remove();
+        if (!copied) throw new Error("Copy is unavailable in this browser.");
+      }
+      button.textContent = "Draft text copied";
+    } catch (error) {
+      setStatus(error?.message || "Could not copy the retained draft text.", "error", 0);
+    }
+  }
+
+  async function openRetainedProtectedDraftRecovery() {
+    const draft = state.retainedProtectedStudyDraft;
+    const ownerId = String(state.loadedStudyUserId || "");
+    const studyId = String(state.activeStudyId || "");
+    const editorGeneration = state.editorGeneration;
+    const loadGeneration = state.studyLoadGeneration;
+    if (!isCurrentRetainedProtectedDraft(draft) ||
+        !(await isTrustedRetainedDraftContext(draft, ownerId, studyId, editorGeneration, loadGeneration)) ||
+        state.retainedProtectedStudyDraft !== draft) {
+      if (state.editorGeneration === editorGeneration && state.studyLoadGeneration === loadGeneration &&
+          String(state.loadedStudyUserId || "") === ownerId && String(state.activeStudyId || "") === studyId) {
+        setStatus("The retained protected draft is no longer available for this Study.", "error", 0);
+      }
+      return;
+    }
+    const modal = ensureRetainedProtectedDraftModal();
+    const panel = modal.firstElementChild;
+    const data = draft.data || {};
+    const title = document.createElement("h2");
+    title.id = "study-retained-protected-draft-title";
+    title.textContent = "Retained protected draft";
+    const intro = document.createElement("p");
+    intro.className = "study-modal-intro";
+    intro.textContent = "This device-local draft was retained from a resolved conflict. Reviewing or copying it does not change the current Study, the stored draft, or the resolved conflict.";
+    const details = document.createElement("pre");
+    details.className = "study-conflict-snapshot-content";
+    details.textContent = protectedDraftPlainText(draft) || "This retained draft has no readable text.";
+    const formatting = document.createElement("p");
+    formatting.className = "study-conflict-copy";
+    formatting.textContent = "Copy draft text copies plain text only; rich formatting is not preserved.";
+    const actions = document.createElement("div");
+    actions.className = "study-conflict-actions";
+    const copy = makeConflictCenterButton("Copy draft text", () => void copyRetainedProtectedDraftText(details.textContent || "", copy));
+    const close = makeConflictCenterButton("Close", () => { modal.hidden = true; }, true);
+    actions.append(copy, close);
+    panel.replaceChildren(title, intro, details, formatting, actions);
+    modal.hidden = false;
+  }
+
+  function renderRetainedProtectedDraftNotice() {
+    const notice = ensureRetainedProtectedDraftNotice();
+    if (!notice) return;
+    if (!isCurrentRetainedProtectedDraft()) {
+      clearRetainedProtectedDraftNotice();
+      return;
+    }
+    notice.replaceChildren();
+    const copy = document.createElement("span");
+    copy.textContent = "A device-local protected draft from a resolved conflict remains available.";
+    const actions = document.createElement("span");
+    actions.className = "study-conflict-actions";
+    actions.appendChild(makeConflictCenterButton("Review retained protected draft", openRetainedProtectedDraftRecovery, true));
+    notice.append(copy, actions);
+    notice.hidden = false;
+  }
+
+  async function getRetainedProtectedDraftForStudy(ownerId, studyId) {
+    if (!ownerId || !studyId || !window.UserData?.getConflictProtectedStudyDraft) return null;
+    const draft = await window.UserData.getConflictProtectedStudyDraft(ownerId, studyId);
+    return retainedProtectedDraftMatchesActiveStudy(draft, ownerId, studyId)
+      ? draft
+      : null;
+  }
+
+  async function showRetainedProtectedDraftIfCurrent(draft, ownerId, studyId) {
+    if (!retainedProtectedDraftMatchesActiveStudy(draft, ownerId, studyId)) return;
+    const editorGeneration = state.editorGeneration;
+    const loadGeneration = state.studyLoadGeneration;
+    if (!(await isTrustedRetainedDraftContext(draft, String(ownerId || ""), String(studyId || ""), editorGeneration, loadGeneration))) return;
+    state.retainedProtectedStudyDraft = draft;
+    renderRetainedProtectedDraftNotice();
+  }
+
   function protectedDraftMatchesActiveContext(draft, conflictCase) {
     const ownerId = String(state.loadedStudyUserId || window.UserData?.getLiveAuthenticatedUserId?.() || "");
     return Boolean(
@@ -330,6 +561,24 @@
       String(draft.studyId || "") === String(state.activeStudyId || "") &&
       String(draft.purpose || "") === "study-conflict-protected" &&
       (!conflictCase || !draft.conflictCaseId || String(draft.conflictCaseId) === String(conflictCase.id || ""))
+    );
+  }
+
+  function isMatchingProtectedDraftOpenInEditor(draft, conflictCase) {
+    const source = state.editorStudySource;
+    const draftIdentityMatches = isLegacyProtectedDraft(draft)
+      ? !String(source?.draftId || "") && source?.draftRevision == null
+      : String(source?.draftId || "") === String(draft.protectedDraftId || "") &&
+        Number(source?.draftRevision) === Number(draft.draftRevision);
+    return Boolean(
+      draft &&
+      source?.kind === "protected-draft" &&
+      protectedDraftMatchesActiveContext(draft, conflictCase) &&
+      String(source.ownerId || "") === String(draft.userId || "") &&
+      String(source.studyId || "") === String(draft.studyId || "") &&
+      String(source.conflictCaseId || "") === String(draft.conflictCaseId || conflictCase?.id || "") &&
+      draftIdentityMatches &&
+      String(source.editorFingerprint || "") === studyDraftSnapshotFingerprint(collectStudyData())
     );
   }
 
@@ -463,6 +712,8 @@
       !sourceStudy ||
       !liveOwnerId ||
       String(draft.userId || "") !== liveOwnerId ||
+      !fallbackStudy?.id ||
+      String(draft.studyId || "") !== String(fallbackStudy.id) ||
       String(draft.purpose || "") !== "study-conflict-protected" ||
       (conflictCase && String(draft.conflictCaseId || conflictCase.id || "") !== String(conflictCase.id || ""))
     ) {
@@ -488,36 +739,12 @@
       studyId: String(draft.studyId || ""),
       conflictCaseId: String(draft.conflictCaseId || conflictCase?.id || ""),
       draftId: String(draft.protectedDraftId || ""),
-      draftRevision: Number(draft.draftRevision),
+      draftRevision: draft.draftRevision ?? null,
+      editorFingerprint: studyDraftSnapshotFingerprint(collectStudyData()),
       editorGeneration: state.editorGeneration
     });
-    state.hasUnsavedChanges = true;
     setSaveState("Protected local draft open");
     return true;
-  }
-
-  function overlayProtectedDraftInStudyList(draft) {
-    if (!draft?.data || String(draft.studyId || "") !== String(state.activeStudyId || "")) return;
-    const index = state.studies.findIndex((study) => String(study?.id || "") === String(draft.studyId));
-    if (index < 0) return;
-    const draftData = cloneStudyDraftData(draft.data);
-    // Legacy protected drafts predate previewText. Derive a display-only
-    // preview from their own content rather than retaining remote text.
-    const hasExplicitPreview = Object.prototype.hasOwnProperty.call(draftData, "previewText");
-    const previewSource = hasExplicitPreview
-      ? String(draftData.previewText || "")
-      : (() => {
-          const preview = document.createElement("div");
-          preview.innerHTML = String(draftData.contentHtml || "");
-          return (preview.textContent || "").replace(/\s+/g, " ").trim().slice(0, 500);
-        })();
-    state.studies[index] = {
-      ...state.studies[index],
-      ...draftData,
-      id: String(draft.studyId),
-      previewText: previewSource,
-      conflictRecoveryEntry: true
-    };
   }
 
   function mergeDurableConflictEntriesIntoStudyList() {
@@ -675,6 +902,78 @@
     container.appendChild(card);
   }
 
+  function durableConflictResolutionLabel(conflictCase, operation) {
+    if (operation === "use_other_version") return "Use saved server version";
+    if (operation === "keep_my_changes") return "Use conflict-originating change";
+    if (operation === "keep_both") return "Keep both as separate Studies";
+    if (operation === "decide_later") return "Decide later — preserve all versions";
+    return isMatchingProtectedDraftOpenInEditor(state.protectedStudyDraft, conflictCase)
+      ? "Resolve using protected local draft in editor"
+      : "Resolve using current editor";
+  }
+
+  function durableConflictResolutionConfirmation(conflictCase, operation, extra = {}) {
+    const protectedDraftOpen = isMatchingProtectedDraftOpenInEditor(
+      state.protectedStudyDraft,
+      conflictCase
+    );
+    const draftNote = protectedDraftOpen
+      ? " The protected local draft is currently displayed in the editor and is included only if you choose the editor-based resolution."
+      : " Any device-local protected draft is not automatically included in this resolution.";
+    if (operation === "use_other_version") {
+      return `Use the saved server version at conflict for the original Study? The conflict-originating change will remain immutable evidence.${draftNote}`;
+    }
+    if (operation === "keep_my_changes") {
+      return `Use the conflict-originating change for the original Study? This immutable snapshot does not necessarily belong to this device.${draftNote}`;
+    }
+    if (operation === "keep_both") {
+      return `Resolve this conflict by retaining the saved server version as the original Study and creating a separate Study from the conflict-originating change titled “${extra.keepBothTitle || ""}”?${draftNote}`;
+    }
+    if (operation === "decide_later") {
+      return "Defer this conflict? No Study will be replaced and no duplicate will be created. The conflict remains unresolved, Save and Delete restrictions remain, and immutable evidence plus device-local drafts stay available.";
+    }
+    return `Resolve this conflict using the complete current editor snapshot? It will replace the original Study and is not an automatic combination of versions.${draftNote}`;
+  }
+
+  function isCurrentDurableConflictConfirmation(conflictCase, confirmation) {
+    const current = getActiveDurableConflictCase();
+    if (!confirmation || !current) return false;
+    if (
+      String(window.UserData?.getLiveAuthenticatedUserId?.() || "") !== String(confirmation.ownerId || "") ||
+      String(state.activeStudyId || "") !== String(confirmation.studyId || "") ||
+      state.editorGeneration !== confirmation.editorGeneration ||
+      String(current.id || "") !== String(confirmation.caseId || "") ||
+      Number(current.caseVersion) !== Number(confirmation.caseVersion) ||
+      String(conflictCase?.id || "") !== String(confirmation.caseId || "")
+    ) return false;
+    return String(confirmation.editorFingerprint || "") === studyDraftSnapshotFingerprint(collectStudyData());
+  }
+
+  function requestDurableConflictOperation(conflictCase, operation, extra = {}) {
+    if (operation === "keep_both" && !extra.keepBothTitle) {
+      setStatus("Keep both as separate Studies requires an explicit duplicate title.", "error", 0);
+      return;
+    }
+    const confirmation = {
+      ownerId: String(conflictCase?.userId || ""),
+      studyId: String(conflictCase?.studyId || ""),
+      caseId: String(conflictCase?.id || ""),
+      caseVersion: Number(conflictCase?.caseVersion),
+      editorGeneration: state.editorGeneration,
+      editorFingerprint: studyDraftSnapshotFingerprint(collectStudyData())
+    };
+    if (!isCurrentDurableConflictConfirmation(conflictCase, confirmation)) {
+      setStatus("The conflict or editor changed. Review the current evidence before choosing a resolution.", "error", 0);
+      return;
+    }
+    if (!window.confirm(durableConflictResolutionConfirmation(conflictCase, operation, extra))) return;
+    if (!isCurrentDurableConflictConfirmation(conflictCase, confirmation)) {
+      setStatus("The conflict or editor changed while confirmation was open. Choose again after reviewing the latest state.", "error", 0);
+      return;
+    }
+    void submitDurableConflictOperation(conflictCase, operation, extra, confirmation);
+  }
+
   async function openDurableConflictCenter(caseId = "") {
     const activeCase = getActiveDurableConflictCase();
     const requestedId = String(caseId || activeCase?.id || "");
@@ -741,23 +1040,21 @@
     const actions = document.createElement("div");
     actions.className = "study-conflict-actions";
     actions.append(
-      makeConflictCenterButton("Use Other Version", () => void submitDurableConflictOperation(conflictCase, "use_other_version")),
-      makeConflictCenterButton("Keep My Changes", () => void submitDurableConflictOperation(conflictCase, "keep_my_changes")),
-      makeConflictCenterButton("Decide Later", () => void submitDurableConflictOperation(conflictCase, "decide_later"), true)
+      makeConflictCenterButton(durableConflictResolutionLabel(conflictCase, "use_other_version"), () => requestDurableConflictOperation(conflictCase, "use_other_version")),
+      makeConflictCenterButton(durableConflictResolutionLabel(conflictCase, "keep_my_changes"), () => requestDurableConflictOperation(conflictCase, "keep_my_changes")),
+      makeConflictCenterButton(durableConflictResolutionLabel(conflictCase, "decide_later"), () => requestDurableConflictOperation(conflictCase, "decide_later"), true)
     );
     const keepBothTitle = document.createElement("input");
     keepBothTitle.type = "text";
     keepBothTitle.placeholder = "Required duplicate title for Keep Both";
-    const keepBoth = makeConflictCenterButton("Keep Both", () => void submitDurableConflictOperation(conflictCase, "keep_both", { keepBothTitle: keepBothTitle.value.trim() }));
-    const merge = makeConflictCenterButton("Merge current editor snapshot", () => {
+    const keepBoth = makeConflictCenterButton(durableConflictResolutionLabel(conflictCase, "keep_both"), () => requestDurableConflictOperation(conflictCase, "keep_both", { keepBothTitle: keepBothTitle.value.trim() }));
+    const merge = makeConflictCenterButton(durableConflictResolutionLabel(conflictCase, "merge_changes"), () => {
       const current = collectStudyData();
       if (String(state.activeStudyId || "") !== String(conflictCase.studyId) || !current.title) {
         setStatus("Open this conflicted Study and provide a complete title before confirming a merged snapshot.", "error", 0);
         return;
       }
-      if (window.confirm("Send the complete currently visible Study snapshot as the explicit merge result?")) {
-        void submitDurableConflictOperation(conflictCase, "merge_changes", { mergedStudy: { ...current, id: conflictCase.studyId } });
-      }
+      requestDurableConflictOperation(conflictCase, "merge_changes", { mergedStudy: { ...current, id: conflictCase.studyId } });
     });
     panel.append(header, snapshots, keepBothTitle, actions, keepBoth, merge);
     modal.dataset.ownerId = String(context.ownerId || "");
@@ -926,7 +1223,7 @@
     }
   }
 
-  async function submitDurableConflictOperation(conflictCase, operation, extra = {}) {
+  async function submitDurableConflictOperation(conflictCase, operation, extra = {}, confirmation = null) {
     const ownerId = String(conflictCase?.userId || "");
     const current = getActiveDurableConflictCase();
     if (!ownerId || !current || current.id !== conflictCase.id || current.caseVersion !== conflictCase.caseVersion) {
@@ -945,7 +1242,11 @@
       String(conflictCase.studyId || "") === editorContext.studyId
     );
     if (operation === "keep_both" && !extra.keepBothTitle) {
-      setStatus("Keep Both requires an explicit duplicate title.", "error", 0);
+      setStatus("Keep both as separate Studies requires an explicit duplicate title.", "error", 0);
+      return;
+    }
+    if (!confirmation || !isCurrentDurableConflictConfirmation(conflictCase, confirmation)) {
+      setStatus("The conflict or editor changed before the resolution could be submitted. Review and confirm again.", "error", 0);
       return;
     }
     if (state.isResolvingDurableConflict) return;
@@ -955,34 +1256,34 @@
       setStatus("A previous resolution for this Study is still being recovered. Retry or wait for confirmation before choosing another resolution.", "error", 0);
       return;
     }
-    let request = await window.UserData?.getStudyConflictOperationRequest?.(ownerId, key);
-    if (!request) {
-      request = {
-        operationId: newClientOperationId(),
-        expectedCaseVersion: conflictCase.caseVersion,
-        operation,
-        ...cloneStudyDraftData(extra)
-      };
-      request = await window.UserData?.saveStudyConflictOperationRequest?.(ownerId, key, request, {
-        caseId: conflictCase.id,
-        studyId: conflictCase.studyId,
-        recoveryStatus: "pending"
-      }) || request;
-    } else if (!request.ownerId || !request.caseId || !request.studyId) {
-      request = await window.UserData?.saveStudyConflictOperationRequest?.(ownerId, key, request, {
-        caseId: conflictCase.id,
-        studyId: conflictCase.studyId,
-        recoveryStatus: "pending"
-      }) || request;
-    }
-    setDurableConflictRecovery(request);
-    await markDurableConflictOperationRecovery(ownerId, key, {
-      recoveryStatus: "submitted",
-      lastError: ""
-    });
     state.isResolvingDurableConflict = true;
     updateStudyActionAvailability();
     try {
+      let request = await window.UserData?.getStudyConflictOperationRequest?.(ownerId, key);
+      if (!request) {
+        request = {
+          operationId: newClientOperationId(),
+          expectedCaseVersion: conflictCase.caseVersion,
+          operation,
+          ...cloneStudyDraftData(extra)
+        };
+        request = await window.UserData?.saveStudyConflictOperationRequest?.(ownerId, key, request, {
+          caseId: conflictCase.id,
+          studyId: conflictCase.studyId,
+          recoveryStatus: "pending"
+        }) || request;
+      } else if (!request.ownerId || !request.caseId || !request.studyId) {
+        request = await window.UserData?.saveStudyConflictOperationRequest?.(ownerId, key, request, {
+          caseId: conflictCase.id,
+          studyId: conflictCase.studyId,
+          recoveryStatus: "pending"
+        }) || request;
+      }
+      setDurableConflictRecovery(request);
+      await markDurableConflictOperationRecovery(ownerId, key, {
+        recoveryStatus: "submitted",
+        lastError: ""
+      });
       const result = await window.UserData.submitStudyConflictCaseOperation(ownerId, conflictCase.id, request);
       await markDurableConflictOperationRecovery(ownerId, key, {
         recoveryStatus: "reconciled",
@@ -1008,27 +1309,27 @@
       await refreshDurableStudyConflictCases();
       if (!isCurrentContext()) return;
 
-      if (operation === "keep_both" && resultingStudy?.id) {
-        /*
-         * Keep Both creates a separate Study on the server. Add that exact
-         * returned record to the visible list immediately, then replace the
-         * conflicted editor with the case's already-verified remote original.
-         * This both acknowledges the completed choice and prevents the stale
-         * local conflict snapshot from becoming an ordinary editable Study.
-         */
-        upsertStudyInState(resultingStudy);
-        const remoteOriginal = nextCase?.remoteStudy || conflictCase.remoteStudy;
-        if (remoteOriginal?.id && String(remoteOriginal.id) === editorContext.studyId) {
-          applyIncomingStudy(remoteOriginal, "");
-        } else {
-          renderStudyList();
+      if (operation !== "decide_later") {
+        const retainedDraft = state.protectedStudyDraft;
+        const resolvedOriginal = nextCase?.resolutionStudy || result?.result?.study || nextCase?.remoteStudy || null;
+        if (
+          !resolvedOriginal?.id ||
+          String(resolvedOriginal.id) !== editorContext.studyId ||
+          (resolvedOriginal.userId && String(resolvedOriginal.userId) !== ownerId)
+        ) {
+          throw new Error("The resolved original Study was not returned for the current conflict.");
         }
+        if (operation === "keep_both" && resultingStudy?.id) {
+          upsertStudyInState(resultingStudy);
+        }
+        applyIncomingStudy(resolvedOriginal, "");
+        showRetainedProtectedDraftIfCurrent(retainedDraft, ownerId, editorContext.studyId);
       }
       ensureConflictCenter().hidden = true;
       /* A protected draft is deliberately never discarded by a server resolution. */
       setStatus(
         operation === "keep_both"
-          ? "Keep Both created a separate Study. The original now shows the other version."
+          ? "Keep both created a separate Study from the conflict-originating change. The original retains the saved server version."
           : operation === "decide_later"
             ? "Conflict deferred. All versions and protected drafts remain available."
             : "Conflict operation recorded. Any protected local draft remains available for review.",
@@ -1081,25 +1382,45 @@
     text.textContent = state.protectedStudyDraftError
       ? `${state.protectedStudyDraftError} Ordinary Save and Delete remain blocked.`
       : state.protectedStudyDraft
-        ? "This device has a protected local draft. You may update it without synchronizing; ordinary Save and Delete remain blocked."
+        ? isLegacyProtectedDraft(state.protectedStudyDraft)
+          ? "This legacy protected draft is preserved read-only and cannot be updated in place. Ordinary Save and Delete remain blocked."
+          : "This device has a protected local draft. You may update it without synchronizing; ordinary Save and Delete remain blocked."
         : remoteEvidenceAdvanced
           ? "Newer conflict evidence is available. Review Differences before resolving; ordinary Save and Delete remain blocked."
           : "This Study has a durable server conflict case. Ordinary Save and Delete are blocked; your local draft can be protected without synchronizing it.";
+    if (state.protectedStudyDraftReviewMessage) {
+      text.textContent = `${state.protectedStudyDraftReviewMessage} ${text.textContent}`;
+    }
     const actions = document.createElement("span");
     actions.className = "study-conflict-actions";
     actions.appendChild(makeConflictCenterButton("Review Differences", () => void openDurableConflictCenter(conflictCase.id)));
     if (state.protectedStudyDraft?.data) {
+      const protectedDraftIsOpen = isMatchingProtectedDraftOpenInEditor(
+        state.protectedStudyDraft,
+        conflictCase
+      );
+      if (protectedDraftIsOpen) {
+        const open = document.createElement("span");
+        open.className = "study-conflict-copy";
+        open.textContent = "Protected draft is open in the editor.";
+        actions.appendChild(open);
+      } else {
       actions.appendChild(makeConflictCenterButton("Review protected draft", () => {
+        if (
+          state.hasUnsavedChanges &&
+          !window.confirm("Open the protected draft in the editor? The currently visible unsaved editor content will be replaced. Protect it first if you need to retain it.")
+        ) return;
         if (!applyProtectedDraftToEditor(state.protectedStudyDraft, conflictCase, getDurableConflictDisplayStudy(conflictCase))) {
           state.protectedStudyDraftError = "The protected draft no longer matches this conflict. It was not opened or changed.";
           renderDurableStudyConflictNotice();
           return;
         }
         state.activeDurableConflictCaseId = conflictCase.id;
-        overlayProtectedDraftInStudyList(state.protectedStudyDraft);
+        state.protectedStudyDraftReviewMessage = "Protected local draft opened in the editor; it has not been synchronized.";
         renderStudyList();
         renderDurableStudyConflictNotice();
       }));
+      }
     }
     els.status.append(text, actions);
     setSaveState(
@@ -1475,10 +1796,14 @@
     if (isUpdate && !canUpdateContext) {
       throw new Error("This protected draft was not the source of the current editor. Reopen the protected draft before updating it.");
     }
+    let requestedDraftId = "";
     const runSave = () => {
       if (!isCurrentEditorSaveContext(context)) {
         throw new Error("The Study changed before its protected draft could be updated. The existing draft was left unchanged.");
       }
+      requestedDraftId = isUpdate
+        ? String(existingDraft.protectedDraftId || "")
+        : newProtectedDraftId();
       return window.UserData.saveConflictProtectedStudyDraft(userId, {
         draftKey: `study:${studyId}`,
         studyId,
@@ -1487,9 +1812,7 @@
         data: snapshot,
         durableConflictCase,
         conflictCaseId: String(durableConflictCase?.id || existingDraft?.conflictCaseId || ""),
-        protectedDraftId: isUpdate
-          ? String(existingDraft.protectedDraftId || "")
-          : newProtectedDraftId(),
+        protectedDraftId: requestedDraftId,
         expectedDraftId: isUpdate ? String(existingDraft.protectedDraftId || "") : "",
         expectedDraftRevision: isUpdate ? Number(existingDraft.draftRevision) : null
       });
@@ -1499,6 +1822,13 @@
     const draft = await queuedSave;
 
     if (isCurrentEditorSaveContext(context)) {
+      const currentDraft = state.protectedStudyDraft;
+      const previousDraftStillCurrent = existingDraft
+        ? Boolean(currentDraft &&
+          String(currentDraft.protectedDraftId || "") === String(existingDraft.protectedDraftId || "") &&
+          Number(currentDraft.draftRevision) === Number(existingDraft.draftRevision) &&
+          String(currentDraft.conflictCaseId || "") === String(existingDraft.conflictCaseId || ""))
+        : !currentDraft;
       state.protectedStudyDraft = draft;
       setEditorStudySource({
         kind: "protected-draft",
@@ -1506,12 +1836,32 @@
         studyId: String(draft.studyId || ""),
         conflictCaseId: String(draft.conflictCaseId || ""),
         draftId: String(draft.protectedDraftId || ""),
-        draftRevision: Number(draft.draftRevision),
+        draftRevision: draft.draftRevision ?? null,
+        editorFingerprint: studyDraftSnapshotFingerprint(collectStudyData()),
         editorGeneration: state.editorGeneration
       });
-      overlayProtectedDraftInStudyList(draft);
       renderStudyList();
       state.protectedStudyDraftError = "";
+      const activeCase = getActiveDurableConflictCase();
+      const expectedCaseId = String(durableConflictCase?.id || existingDraft?.conflictCaseId || "");
+      const expectedRevision = isUpdate ? Number(existingDraft.draftRevision) + 1 : 1;
+      if (
+        previousDraftStillCurrent &&
+        String(context.ownerId || "") === String(userId) &&
+        String(draft?.userId || "") === String(userId) &&
+        String(draft?.studyId || "") === studyId &&
+        String(draft?.purpose || "") === "study-conflict-protected" &&
+        String(draft?.conflictCaseId || "") === expectedCaseId &&
+        (!durableConflictCase || (String(activeCase?.id || "") === expectedCaseId &&
+          String(activeCase?.userId || "") === String(userId) &&
+          String(activeCase?.studyId || "") === studyId)) &&
+        Boolean(requestedDraftId) && String(draft?.protectedDraftId || "") === requestedDraftId &&
+        Number.isInteger(expectedRevision) && Number(draft?.draftRevision) === expectedRevision &&
+        studyDraftSnapshotFingerprint(draft.data) === studyDraftSnapshotFingerprint(snapshot) &&
+        studyDraftSnapshotFingerprint(collectStudyData()) === studyDraftSnapshotFingerprint(snapshot)
+      ) {
+        markClean("Protected local draft saved");
+      }
     }
     return draft;
   }
@@ -1906,12 +2256,21 @@
 
     return Boolean(
       context &&
+      hasCurrentStudyOwnerAuthorization() && context.ownerId && context.ownerId === expectedStudyOwnerId &&
       context.editorGeneration === state.editorGeneration &&
       String(state.activeStudyId || "") === context.studyId &&
-      (!context.ownerId || !liveOwnerId || context.ownerId === liveOwnerId) &&
-      (!state.loadedStudyUserId || !context.ownerId ||
-        context.ownerId === state.loadedStudyUserId)
+      (liveOwnerId ? context.ownerId === liveOwnerId : sharedAuthIsSignedInOffline()) &&
+      context.ownerId === state.loadedStudyUserId
     );
+  }
+
+  async function isAuthorizedStudyOwner(ownerId) {
+    try {
+      return Boolean(ownerId && window.UserData?.requireAuthorizedStudyOwner &&
+        await window.UserData.requireAuthorizedStudyOwner(ownerId));
+    } catch (_) {
+      return false;
+    }
   }
 
   async function saveCurrentStudyDraftNow(options = {}) {
@@ -1932,17 +2291,21 @@
     const snapshot = cloneStudyDraftData(collectStudyData());
     const studyId = state.activeStudyId || "";
     const baseVersion = state.activeStudyVersion;
+    const ownerId = String(state.loadedStudyUserId || window.UserData.getLiveAuthenticatedUserId() || "");
 
     if (showStatus) {
       setSaveState("Saving draft on this device...");
     }
 
-    const runSave = async () => window.UserData.saveStudyDraft({
-      draftKey,
-      studyId,
-      baseVersion,
-      data: snapshot
-    });
+    const runSave = async () => {
+      if (generation !== localStudyAutoSaveGeneration || !ownerId ||
+          String(window.UserData?.getLiveAuthenticatedUserId?.() || "") !== ownerId ||
+          String(state.loadedStudyUserId || "") !== ownerId) return null;
+      if (!(await isAuthorizedStudyOwner(ownerId)) || generation !== localStudyAutoSaveGeneration ||
+          String(window.UserData?.getLiveAuthenticatedUserId?.() || "") !== ownerId ||
+          String(state.loadedStudyUserId || "") !== ownerId) return null;
+      return window.UserData.saveStudyDraft({ draftKey, studyId, baseVersion, data: snapshot });
+    };
 
     const queuedSave = localStudySaveQueue.then(runSave, runSave);
     localStudySaveQueue = queuedSave.catch(() => null);
@@ -2095,6 +2458,10 @@
   }
   
   function showApp() {
+    if (!hasCurrentStudyOwnerAuthorization()) {
+      showAuthChecking();
+      return;
+    }
     if (els.authMessage) els.authMessage.hidden = true;
     if (els.app) els.app.hidden = false;
   
@@ -2104,6 +2471,18 @@
   }
 
   let studyLoadPromise = null;
+  let studyOwnerGeneration = 0;
+  let expectedStudyOwnerId = "";
+  let authorizedStudyOwnerId = "";
+  let studyOwnerCheckSequence = 0;
+  const STUDY_OWNER_RECHECK_MS = 15000;
+
+  function hasCurrentStudyOwnerAuthorization() {
+    const live = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+    return Boolean(authorizedStudyOwnerId && authorizedStudyOwnerId === expectedStudyOwnerId &&
+      (!state.loadedStudyUserId || state.loadedStudyUserId === authorizedStudyOwnerId) &&
+      (live ? live === authorizedStudyOwnerId : sharedAuthIsSignedInOffline()));
+  }
   let studyAuthRetryTimer = null;
   let studyAuthRetryCount = 0;
   let activeStudyRemoteCheckPromise = null;
@@ -2193,9 +2572,20 @@
       }, delay);
   }
 
-  function handleStudyDeskAuthState(user) {
-    if (!user) {
+  function clearStudyDeskOwnerDisplay() {
+      studyOwnerCheckSequence += 1;
+      authorizedStudyOwnerId = "";
+      studyOwnerGeneration += 1;
+      state.studyLoadGeneration += 1;
+      state.editorGeneration += 1;
+      cancelLocalStudyAutosave();
+      showAuthChecking();
+      studyLoadPromise = null;
       clearStudyAuthRetry();
+      state.retainedProtectedStudyDraft = null;
+      clearRetainedProtectedDraftNotice();
+      const retainedModal = byId("study-retained-protected-draft-modal");
+      if (retainedModal) { retainedModal.hidden = true; retainedModal.firstElementChild?.replaceChildren(); }
 
       state.studies = [];
       state.categories = [];
@@ -2214,10 +2604,79 @@
       state.durableConflictOperationRecoveries.clear();
       state.activeDurableConflictCaseId = "";
       state.loadedStudyUserId = "";
-  
+      state.persistedStudyConflict = null;
+      state.protectedStudyDraft = null;
+      state.newerVersionProtectedDraft = null;
+      state.editorStudySource = null;
+      state.isResolvingDurableConflict = false;
+      state.localDraftKey = "";
+      state.selectedTags = [];
+      state.linkedScriptures = [];
+      state.hasUnsavedChanges = false;
+      state.categorySyncRecords = [];
+      state.deleteConflictStudyIds.clear();
+      if (window.AppConflictDialog?.isOpen?.()) window.AppConflictDialog.close();
+      for (const modal of document.querySelectorAll('.study-modal')) {
+        modal.hidden = true;
+        if (modal.id === 'study-conflict-center-modal' || modal.id === 'study-retained-protected-draft-modal') {
+          modal.firstElementChild?.replaceChildren();
+        }
+      }
+      if (els.list) els.list.replaceChildren();
+      applyStudyToForm(getEmptyStudy());
+  }
+
+  function handleStudyDeskAuthState(user, revalidateOnly = false) {
+    if (!user) {
+      expectedStudyOwnerId = "";
+      clearStudyDeskOwnerDisplay();
       showLoggedOut();
       return;
     }
+
+    const incomingOwnerId = String(user.id || "");
+    if (!incomingOwnerId || incomingOwnerId === "authenticated-user") {
+      // Resolve a missing live identity through the existing trusted offline path.
+      if (sharedAuthIsSignedInOffline()) {
+        const generation = studyOwnerGeneration;
+        getTrustedStudyUserId().then((trustedId) => {
+          if (generation === studyOwnerGeneration && sharedAuthIsSignedInOffline() && trustedId) {
+            handleStudyDeskAuthState({ id: String(trustedId) });
+          }
+        }).catch(() => {});
+      }
+      return;
+    }
+    if (expectedStudyOwnerId && expectedStudyOwnerId !== incomingOwnerId) {
+      clearStudyDeskOwnerDisplay();
+    }
+    expectedStudyOwnerId = incomingOwnerId;
+    const generation = studyOwnerGeneration;
+    const sequence = ++studyOwnerCheckSequence;
+    Promise.resolve().then(() => {
+      if (!window.UserData?.requireAuthorizedStudyOwner) throw new Error("Study owner verification is unavailable.");
+      return window.UserData.requireAuthorizedStudyOwner(incomingOwnerId);
+    }).then(() => {
+      if (generation !== studyOwnerGeneration || sequence !== studyOwnerCheckSequence ||
+          expectedStudyOwnerId !== incomingOwnerId) return;
+      authorizedStudyOwnerId = incomingOwnerId;
+      if (revalidateOnly && state.hasLoaded) return;
+      applyAuthorizedStudyDeskAuthState(incomingOwnerId);
+    }).catch((error) => {
+      if (generation !== studyOwnerGeneration || sequence !== studyOwnerCheckSequence ||
+          expectedStudyOwnerId !== incomingOwnerId) return;
+      if (getSharedStudyAuthState() === "checking" || error?.code === "STUDY_OWNER_VERIFICATION_TIMEOUT") {
+        authorizedStudyOwnerId = "";
+        showAuthChecking();
+        return;
+      }
+      expectedStudyOwnerId = "";
+      clearStudyDeskOwnerDisplay();
+      showLoggedOut();
+    });
+  }
+
+  function applyAuthorizedStudyDeskAuthState(incomingOwnerId) {
   
     if (state.hasLoaded) {
       clearStudyAuthRetry();
@@ -2234,9 +2693,10 @@
     }
   
     if (!studyLoadPromise) {
-      studyLoadPromise = loadStudies()
+      const generation = studyOwnerGeneration;
+      const promise = loadStudies(incomingOwnerId, generation)
         .then(async () => {
-          if (sharedAuthIsSignedInOnline()) {
+          if (generation === studyOwnerGeneration && expectedStudyOwnerId === incomingOwnerId && sharedAuthIsSignedInOnline()) {
             try {
               await reconcileDurableConflictOperations();
             } catch (error) {
@@ -2245,8 +2705,9 @@
           }
         })
         .finally(() => {
-          studyLoadPromise = null;
+          if (studyLoadPromise === promise) studyLoadPromise = null;
         });
+      studyLoadPromise = promise;
     }
   }
   
@@ -2311,6 +2772,22 @@
       }
     );
 
+    const revalidate = () => {
+      if (!expectedStudyOwnerId) return;
+      const live = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+      if (live && live !== expectedStudyOwnerId) {
+        handleStudyDeskAuthState({ id: live }, true);
+      } else {
+        handleStudyDeskAuthState({ id: expectedStudyOwnerId }, true);
+      }
+    };
+    window.addEventListener("focus", revalidate);
+    window.addEventListener("online", revalidate);
+    window.addEventListener("offline", revalidate);
+    window.addEventListener("app-connectivity-changed", revalidate);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) revalidate(); });
+    window.setInterval(() => { if (!document.hidden) revalidate(); }, STUDY_OWNER_RECHECK_MS);
+
     /*
      * The authentication controller may have completed before this script
      * attaches its event listener. Read the already-rendered shared state once
@@ -2344,7 +2821,10 @@
   }
     
   async function fetchJson(url, options = {}) {
-    const response = await fetch(url, {
+    const owner = String(expectedStudyOwnerId || state.loadedStudyUserId || "");
+    const generation = studyOwnerGeneration;
+    if (!owner || !window.UserData?.studyOwnerFetch) throw new Error("The Study owner could not be verified.");
+    const response = await window.UserData.studyOwnerFetch(owner, url, {
       credentials: "include",
       ...options,
       headers: {
@@ -2359,6 +2839,11 @@
       result = await response.json();
     } catch (error) {
       result = { ok: false, message: "Unexpected server response" };
+    }
+
+    if (generation !== studyOwnerGeneration || expectedStudyOwnerId !== owner ||
+        !(await isAuthorizedStudyOwner(owner)) || generation !== studyOwnerGeneration || expectedStudyOwnerId !== owner) {
+      throw new Error("The Study owner changed while the request was pending.");
     }
 
     if (response.status === 401) {
@@ -2953,6 +3438,10 @@
   }
 
   function applyStudyToForm(study) {
+    if (study?.id && !hasCurrentStudyOwnerAuthorization()) {
+      showAuthChecking();
+      return;
+    }
     const data = study || getEmptyStudy();
 
     state.editorGeneration += 1;
@@ -2978,8 +3467,11 @@
     state.isSaving = false;
     state.persistedStudyConflict = null;
     state.protectedStudyDraft = null;
+    state.retainedProtectedStudyDraft = null;
     state.newerVersionProtectedDraft = null;
     state.protectedStudyDraftError = "";
+    state.protectedStudyDraftReviewMessage = "";
+    clearRetainedProtectedDraftNotice();
     setEditorStudySource({
       kind: "saved-study",
       ownerId: String(state.loadedStudyUserId || window.UserData?.getLiveAuthenticatedUserId?.() || ""),
@@ -3100,10 +3592,13 @@
     if (!study || !study.id) return;
 
     const wasPreview = state.isPreview;
+    const retainedDraft = state.retainedProtectedStudyDraft;
+    const ownerId = String(state.loadedStudyUserId || window.UserData?.getLiveAuthenticatedUserId?.() || "");
 
     upsertStudyInState(study);
     applyStudyToForm(study);
     renderStudyList();
+    showRetainedProtectedDraftIfCurrent(retainedDraft, ownerId, study.id);
 
     if (wasPreview) {
       switchToPreview();
@@ -3683,6 +4178,7 @@
         const freshStudy = result.study;
 
         if (!freshStudy) return;
+        window.UserData.assertServerStudyOwner(freshStudy, requestedUserId, requestedStudyId);
 
         const freshVersion = Number(freshStudy.version) || 0;
         const activeVersion = Number(state.activeStudyVersion) || 0;
@@ -3789,7 +4285,10 @@
 
     return state.studies.filter((study) => {
       const typeMatches = state.filter === "all" || study.categoryId === state.filter;
-      return typeMatches && matchesSearch(study, searchValue);
+      const display = getActiveConflictListDisplay(study);
+      const displayMatches = Boolean(display && searchValue &&
+        [display.title, display.previewText].join(" ").toLowerCase().includes(searchValue));
+      return typeMatches && (matchesSearch(study, searchValue) || displayMatches);
     });
   }
 
@@ -3848,8 +4347,58 @@
     renderFilterTabs();
   }
 
+  function getActiveConflictListDisplay(study) {
+    const source = state.editorStudySource;
+    const ownerId = String(state.loadedStudyUserId || "");
+    const liveOwnerId = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+    const studyId = String(study?.id || "");
+    if (!ownerId || (liveOwnerId && liveOwnerId !== ownerId) || !studyId ||
+        studyId !== String(state.activeStudyId || "") ||
+        String(source?.ownerId || "") !== ownerId ||
+        String(source?.studyId || "") !== studyId ||
+        source?.editorGeneration !== state.editorGeneration ||
+        !["conflict-snapshot", "protected-draft", "newer-version-protected-draft"].includes(source?.kind) ||
+        !state.quill || !els.title) return null;
+
+    const durableCase = getActiveDurableConflictCase();
+    const localConflict = state.persistedStudyConflict;
+    if (source.kind === "newer-version-protected-draft") {
+      const draft = state.newerVersionProtectedDraft;
+      if (durableCase || localConflict || !draft?.data ||
+          String(draft.purpose || "") !== "study-newer-version-protected" ||
+          String(draft.userId || "") !== ownerId || String(draft.studyId || "") !== studyId ||
+          !String(draft.protectedDraftId || "") ||
+          String(source.draftId || "") !== String(draft.protectedDraftId) ||
+          !Number.isInteger(Number(draft.draftRevision)) ||
+          Number(source.draftRevision) !== Number(draft.draftRevision)) return null;
+      return { title: els.title.value.trim(), previewText: getPlainPreviewText(), label: "Local-only draft · not synchronized" };
+    }
+    const durableMatches = durableCase &&
+      String(durableCase.userId || "") === ownerId &&
+      String(durableCase.studyId || "") === studyId &&
+      (!source.conflictCaseId || String(source.conflictCaseId) === String(durableCase.id || ""));
+    const localMatches = localConflict &&
+      String(localConflict.userId || "") === ownerId &&
+      String(localConflict.studyId || localConflict.study?.id || "") === studyId &&
+      !source.conflictCaseId;
+    if (!durableMatches && !localMatches) return null;
+
+    // Presentation only: never replace the cached Study or conflict evidence.
+    return {
+      title: els.title.value.trim(),
+      previewText: getPlainPreviewText(),
+      label: source.kind === "protected-draft" ? "Protected local draft" : "Conflict recovery snapshot"
+    };
+  }
+
   function renderStudyList() {
     if (!els.list) return;
+
+    if (!hasCurrentStudyOwnerAuthorization()) {
+      els.list.replaceChildren();
+      showAuthChecking();
+      return;
+    }
 
     els.list.innerHTML = "";
 
@@ -3863,6 +4412,7 @@
     setListStatus(`${studies.length} saved stud${studies.length === 1 ? "y" : "ies"}`);
 
     studies.forEach((study) => {
+      const activeDisplay = getActiveConflictListDisplay(study);
       const button = document.createElement("button");
       button.type = "button";
       button.className = "study-list-item";
@@ -3870,12 +4420,13 @@
       button.dataset.studyId = study.id;
 
       const title = document.createElement("strong");
-      title.textContent = study.title || "Untitled Study";
+      title.textContent = (activeDisplay ? activeDisplay.title : study.title) || "Untitled Study";
 
       const meta = document.createElement("span");
       meta.textContent = [
         formatDate(study.studyDate || study.updatedAt),
         study.category?.name || study.studyType,
+        activeDisplay?.label,
         state.deleteConflictStudyIds.has(String(study.id || ""))
           ? "Deletion conflict"
           : getActiveDurableConflictCase()?.studyId === String(study.id || "")
@@ -3891,7 +4442,8 @@
         .join(" • ");
 
       const preview = document.createElement("span");
-      preview.textContent = study.previewText ? study.previewText.slice(0, 90) : "";
+      const previewText = activeDisplay ? activeDisplay.previewText : study.previewText;
+      preview.textContent = previewText ? previewText.slice(0, 90) : "";
 
       button.append(title, meta);
 
@@ -3926,8 +4478,10 @@
   async function refreshCategoryStateFromLocalData({
     refreshOnline = false
   } = {}) {
+    const ownerGeneration = studyOwnerGeneration;
     const userId =
       await getTrustedStudyUserId();
+    if (ownerGeneration !== studyOwnerGeneration) return true;
 
     if (
       !userId ||
@@ -3955,6 +4509,7 @@
       await window.UserData.listCachedStudyCategories(
         userId
       );
+    if (ownerGeneration !== studyOwnerGeneration) return true;
 
     state.categorySyncRecords =
       Array.isArray(records)
@@ -3987,6 +4542,7 @@
   async function loadCategories({
     refreshOnline = true
   } = {}) {
+    const ownerGeneration = studyOwnerGeneration;
     if (
       await refreshCategoryStateFromLocalData({
         refreshOnline
@@ -4001,6 +4557,8 @@
 
     const result =
       await fetchJson("/api/study-categories");
+
+    if (ownerGeneration !== studyOwnerGeneration) return;
 
     state.categories =
       Array.isArray(result.categories)
@@ -4229,7 +4787,9 @@
   }
 
   async function loadAvailableTags() {
+    const ownerGeneration = studyOwnerGeneration;
     const result = await fetchJson("/api/study-tags");
+    if (ownerGeneration !== studyOwnerGeneration) return;
     state.availableTags = Array.isArray(result.tags) ? result.tags : [];
     renderTagOptions();
   }
@@ -4432,7 +4992,12 @@
     };
   }
 
-  async function loadStudies() {
+  async function loadStudies(ownerId, ownerGeneration) {
+    const isCurrentOwner = () => {
+      const live = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+      return ownerGeneration === studyOwnerGeneration && expectedStudyOwnerId === ownerId &&
+        (!live || live === ownerId);
+    };
     setListStatus("Loading...");
 
     try {
@@ -4440,9 +5005,11 @@
         await loadCategories({
           refreshOnline: false
         });
+        if (!isCurrentOwner()) return;
 
         const userId =
           await getTrustedStudyUserId();
+        if (!isCurrentOwner() || String(userId || "") !== ownerId) return;
         state.loadedStudyUserId = String(userId || "");
 
         const cachedRecords =
@@ -4452,16 +5019,19 @@
                 userId
               )
             : [];
+        if (!isCurrentOwner()) return;
 
         const conflictSummaries =
           userId && window.UserData?.listStudyConflictSummaries
             ? await window.UserData.listStudyConflictSummaries(userId)
             : [];
+        if (!isCurrentOwner()) return;
 
         const durableCases =
           userId && window.UserData?.getCachedStudyConflictCases
             ? await window.UserData.getCachedStudyConflictCases(userId)
             : [];
+        if (!isCurrentOwner()) return;
         state.durableConflictCases.clear();
         durableCases.forEach((conflictCase) => {
           if (["open", "deferred"].includes(String(conflictCase?.status || ""))) {
@@ -4501,7 +5071,6 @@
 
         state.hasLoaded = true;
         clearStudyAuthRetry();
-        showApp();
         renderStudyList();
 
         if (
@@ -4520,16 +5089,23 @@
           );
         }
 
+        if (!isCurrentOwner() || !(await isAuthorizedStudyOwner(ownerId)) || !isCurrentOwner()) return;
+        showApp();
         setListStatus("");
         return;
       }
 
       await loadSetup();
+      if (!isCurrentOwner()) return;
       const loadedUserId = String(
         window.UserData?.getLiveAuthenticatedUserId?.() || ""
       );
+      if (loadedUserId !== ownerId) return;
       state.loadedStudyUserId = loadedUserId;
       const result = await fetchJson("/api/studies");
+      if (!isCurrentOwner()) return;
+      if (!Array.isArray(result.studies) || !window.UserData?.assertServerStudyOwner) throw new Error("The Study list could not be verified.");
+      result.studies.forEach((study) => window.UserData.assertServerStudyOwner(study, ownerId));
       state.studies =
         Array.isArray(result.studies)
           ? result.studies
@@ -4545,14 +5121,17 @@
             userId,
             state.studies
           );
+          if (!isCurrentOwner()) return;
 
           const cachedStudies =
             await window.UserData.listCachedStudies(
               userId
             );
+          if (!isCurrentOwner()) return;
 
           const conflictSummaries =
             await window.UserData.listStudyConflictSummaries?.(userId) || [];
+          if (!isCurrentOwner()) return;
 
           state.deleteConflictStudyIds = new Set(
             conflictSummaries
@@ -4641,12 +5220,12 @@
 
       state.hasLoaded = true;
       clearStudyAuthRetry();
-      showApp();
       try {
         await refreshDurableStudyConflictCases();
       } catch (error) {
         console.warn("Could not refresh durable Study conflict cases:", error);
       }
+      if (!isCurrentOwner()) return;
       renderStudyList();
 
       if (state.studies.length && !state.activeStudyId) {
@@ -4654,7 +5233,10 @@
       } else if (!state.studies.length && !state.activeStudyId) {
         applyStudyToForm(getEmptyStudy());
       }
+      if (!isCurrentOwner() || !(await isAuthorizedStudyOwner(ownerId)) || !isCurrentOwner()) return;
+      showApp();
     } catch (error) {
+      if (!isCurrentOwner()) return;
       if (
         error?.status === 401 &&
         sharedAuthIsSignedInOnline()
@@ -4694,7 +5276,7 @@
       const trustedUserId =
         await getTrustedStudyUserId();
       expectedOwnerId = String(trustedUserId || "");
-      if (!isCurrentLoadContext()) return;
+      if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
 
       const locallyCreated =
         trustedUserId &&
@@ -4714,7 +5296,7 @@
             )
           : null;
 
-      if (!isCurrentLoadContext()) return;
+      if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
 
       if (conflictState?.hasConflict && conflictState.record?.study) {
         const protectedDraft =
@@ -4725,12 +5307,13 @@
               )
             : null;
 
-        if (!isCurrentLoadContext()) return;
+        if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
 
         const fallbackStudy = conflictState.record.deleted === true
           ? conflictState.record.conflictRemote || conflictState.record.study
           : conflictState.record.study;
-        if (!applyProtectedDraftToEditor(protectedDraft, null, fallbackStudy)) {
+        const draftApplied = applyProtectedDraftToEditor(protectedDraft, null, fallbackStudy);
+        if (!draftApplied) {
           applyStudyToForm(fallbackStudy);
           setEditorStudySource({
             kind: "conflict-snapshot",
@@ -4741,7 +5324,6 @@
         }
         state.persistedStudyConflict = conflictState.record;
         state.protectedStudyDraft = protectedDraft;
-        overlayProtectedDraftInStudyList(protectedDraft);
         if (conflictState.record.deleted === true) {
           state.deleteConflictStudyIds.add(String(id));
         }
@@ -4759,7 +5341,7 @@
               )
             : null;
 
-        if (!isCurrentLoadContext()) return;
+        if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
 
         const mutation = conflictState.outboxItems?.[0] || {};
         const fallbackStudy = {
@@ -4798,9 +5380,10 @@
             ? window.UserData.getNewerVersionProtectedStudyDraft(trustedUserId, id)
             : null
         ]);
-        if (!isCurrentLoadContext()) return;
+        if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
         const fallbackStudy = getDurableConflictDisplayStudy(durableConflictCase);
-        if (!applyProtectedDraftToEditor(protectedDraft, durableConflictCase, fallbackStudy)) {
+        const draftApplied = applyProtectedDraftToEditor(protectedDraft, durableConflictCase, fallbackStudy);
+        if (!draftApplied) {
           applyStudyToForm(fallbackStudy);
           setEditorStudySource({
             kind: "conflict-snapshot",
@@ -4813,17 +5396,18 @@
         state.activeDurableConflictCaseId = durableConflictCase.id;
         state.protectedStudyDraft = protectedDraft;
         state.newerVersionProtectedDraft = newerVersionDraft;
-        overlayProtectedDraftInStudyList(protectedDraft);
-        state.hasUnsavedChanges = Boolean(protectedDraft);
         renderStudyList();
         renderDurableStudyConflictNotice();
         return;
       }
 
-      const newerVersionDraft = window.UserData?.getNewerVersionProtectedStudyDraft
-        ? await window.UserData.getNewerVersionProtectedStudyDraft(trustedUserId, id)
-        : null;
-      if (!isCurrentLoadContext()) return;
+      const [newerVersionDraft, retainedProtectedDraft] = await Promise.all([
+        window.UserData?.getNewerVersionProtectedStudyDraft
+          ? window.UserData.getNewerVersionProtectedStudyDraft(trustedUserId, id)
+          : null,
+        getRetainedProtectedDraftForStudy(trustedUserId, id)
+      ]);
+      if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
       if (newerVersionDraft?.data) {
         applyStudyToForm({
           ...cloneStudyDraftData(newerVersionDraft.data),
@@ -4839,8 +5423,8 @@
           draftRevision: Number(newerVersionDraft.draftRevision),
           editorGeneration: state.editorGeneration
         });
-        state.hasUnsavedChanges = true;
         renderStudyList();
+        showRetainedProtectedDraftIfCurrent(retainedProtectedDraft, trustedUserId, id);
         setStatus("A local-only draft from before a newer server version is open. It is not a server conflict case and has not been synchronized.", "", 0);
         return;
       }
@@ -4857,6 +5441,7 @@
           locallyCreated.study
         );
         renderStudyList();
+        showRetainedProtectedDraftIfCurrent(retainedProtectedDraft, trustedUserId, id);
         setStatus("");
         return;
       }
@@ -4874,7 +5459,7 @@
               )
             : null;
 
-        if (!isCurrentLoadContext()) return;
+        if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
 
         if (!cached?.study || cached.deleted === true) {
           throw new Error(
@@ -4884,6 +5469,7 @@
 
         applyStudyToForm(cached.study);
         renderStudyList();
+        showRetainedProtectedDraftIfCurrent(retainedProtectedDraft, trustedUserId, id);
         setStatus("");
         return;
       }
@@ -4892,7 +5478,8 @@
         `/api/studies/${encodeURIComponent(id)}`
       );
 
-      if (!isCurrentLoadContext()) return;
+      if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
+      window.UserData.assertServerStudyOwner(result?.study, expectedOwnerId, id);
 
       if (
         window.UserData?.cacheStudyFromServer &&
@@ -4911,11 +5498,13 @@
         }
       }
 
-      if (!isCurrentLoadContext()) return;
+      if (!isCurrentLoadContext() || !(await isAuthorizedStudyOwner(expectedOwnerId)) || !isCurrentLoadContext()) return;
 
       applyStudyToForm(result.study);
       renderStudyList();
+      showRetainedProtectedDraftIfCurrent(retainedProtectedDraft, trustedUserId, id);
     } catch (error) {
+      if (!isCurrentLoadContext()) return;
       setStatus(error.message, "error");
     }
   }
@@ -5339,6 +5928,9 @@
       return;
     }
 
+    if (!isCurrentEditorSaveContext(saveContext) || !(await isAuthorizedStudyOwner(userId)) ||
+        !isCurrentEditorSaveContext(saveContext)) return;
+
     const localDraftKeyBeforeSave = saveContext.draftKey;
 
     cancelLocalStudyAutosave();
@@ -5362,6 +5954,8 @@
         queued?.study?.study ||
         syncInput;
 
+      if (!isCurrentEditorSaveContext(saveContext) || !(await isAuthorizedStudyOwner(userId)) ||
+          !isCurrentEditorSaveContext(saveContext)) return;
       await deleteLocalStudyDraftForUser(
         userId,
         localDraftKeyBeforeSave
@@ -5554,7 +6148,7 @@
     const deleteContext = {
       editorGeneration: state.editorGeneration,
       studyId,
-      ownerId: String(window.UserData?.getLiveAuthenticatedUserId?.() || "")
+      ownerId: String(state.loadedStudyUserId || window.UserData?.getLiveAuthenticatedUserId?.() || "")
     };
     const currentTitle =
       els.title.value.trim() ||
@@ -5582,6 +6176,9 @@
       );
       return;
     }
+
+    if (!isCurrentEditorSaveContext(deleteContext) || !(await isAuthorizedStudyOwner(userId)) ||
+        !isCurrentEditorSaveContext(deleteContext)) return;
 
     setStatus("Deleting...");
     state.isSaving = true;
