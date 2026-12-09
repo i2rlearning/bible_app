@@ -73,6 +73,7 @@
     editorStudySource: null,
     durableConflictCases: new Map(),
     activeDurableConflictCaseId: "",
+    caseStateRecovery: null,
     isResolvingDurableConflict: false,
     durableConflictOperationRecoveries: new Map(),
     loadedStudyUserId: "",
@@ -205,6 +206,11 @@
   function setStatus(message, type, autoClearMs) {
     if (!els.status) return;
 
+    if (state.caseStateRecovery && !state.caseStateRecovery.ready) {
+      renderCaseStateRecoveryNotice();
+      return;
+    }
+
     if (statusClearTimer) {
       clearTimeout(statusClearTimer);
       statusClearTimer = null;
@@ -243,7 +249,7 @@
   function updateStudyActionAvailability() {
     if (!els.saveButton || !els.deleteButton) return;
 
-    const blockedByRemoteChange = Boolean(state.remoteStudy);
+    const blockedByRemoteChange = Boolean(state.remoteStudy || state.caseStateRecovery);
     const blockedByPersistedConflict = Boolean(
       state.persistedStudyConflict
     );
@@ -273,6 +279,7 @@
     els.saveButton.disabled =
       state.isPreview ||
       state.isSaving ||
+      Boolean(state.caseStateRecovery) ||
       (protectingConflictDraft && Boolean(state.protectedStudyDraft) && !canUpdateProtectedDraft) ||
       (
         !protectingConflictDraft &&
@@ -433,7 +440,20 @@
       ["Date", data.studyDate],
       ["Main Scripture", data.mainScripture]
     ].filter(([, value]) => value).map(([label, value]) => `${label}: ${value}`);
-    const content = (html.textContent || "").replace(/\s+/g, " ").trim();
+    const blocks = new Set(["P", "DIV", "LI", "UL", "OL", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6"]);
+    let text = "";
+    const newline = () => { if (text && !text.endsWith("\n")) text += "\n"; };
+    const visit = (node) => {
+      if (node.nodeType === 3) { text += node.nodeValue || ""; return; }
+      if (node.nodeType !== 1 || ["SCRIPT", "STYLE"].includes(node.tagName)) return;
+      if (node.tagName === "BR") { text += "\n"; return; }
+      const block = blocks.has(node.tagName);
+      if (block) newline();
+      node.childNodes.forEach(visit);
+      if (block) newline();
+    };
+    html.childNodes.forEach(visit);
+    const content = text.replace(/[^\S\n]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
     return [...metadata, content].filter(Boolean).join("\n\n");
   }
 
@@ -778,6 +798,15 @@
     if (String(window.UserData.getLiveAuthenticatedUserId?.() || "") !== ownerId) return [];
 
     const previouslyActiveCase = getActiveDurableConflictCase();
+    const openModal = byId("study-conflict-center-modal");
+    if (previouslyActiveCase && openModal && !openModal.hidden &&
+        String(openModal.dataset.caseId || "") === String(previouslyActiveCase.id || "")) {
+      const replacement = cases.find((item) => String(item.studyId || "") === String(previouslyActiveCase.studyId || ""));
+      if (!replacement || String(replacement.id || "") !== String(previouslyActiveCase.id || "") ||
+          Number(replacement.caseVersion) !== Number(previouslyActiveCase.caseVersion)) {
+        flagOpenDurableConflictCenterEvidenceChange();
+      }
+    }
     Array.from(state.durableConflictCases.entries()).forEach(([key, value]) => {
       if (String(value?.userId || "") === ownerId) state.durableConflictCases.delete(key);
     });
@@ -809,6 +838,12 @@
     return button;
   }
 
+  function closeConflictCenter(modal) {
+    if (!modal) return;
+    modal.hidden = true;
+    if (modal.dataset.evidenceStale === "true") renderCaseStateRecoveryNotice();
+  }
+
   function ensureConflictCenter() {
     let modal = byId("study-conflict-center-modal");
     if (modal) return modal;
@@ -823,7 +858,7 @@
     panel.setAttribute("aria-labelledby", "study-conflict-center-title");
     modal.appendChild(panel);
     modal.addEventListener("click", (event) => {
-      if (event.target === modal && !state.isResolvingDurableConflict) modal.hidden = true;
+      if (event.target === modal && !state.isResolvingDurableConflict) closeConflictCenter(modal);
     });
     document.body.appendChild(modal);
     return modal;
@@ -849,16 +884,136 @@
     );
   }
 
-  function flagOpenDurableConflictCenterEvidenceChange() {
+  function flagOpenDurableConflictCenterEvidenceChange(verifiedCase = null) {
     const modal = byId("study-conflict-center-modal");
     const notice = modal?.querySelector?.(
       "[data-conflict-center-evidence-stale]"
     );
 
-    if (notice) {
+    if (notice && modal && !modal.hidden &&
+        String(modal.dataset.ownerId || "") === String(window.UserData?.getLiveAuthenticatedUserId?.() || "") &&
+        String(modal.dataset.studyId || "") === String(state.activeStudyId || "") &&
+        String(modal.dataset.editorGeneration || "") === String(state.editorGeneration)) {
+      modal.dataset.evidenceStale = "true";
+      const existing = state.caseStateRecovery;
+      if (!existing || existing.ownerId !== String(modal.dataset.ownerId || "") ||
+          existing.studyId !== String(modal.dataset.studyId || "") ||
+          existing.caseId !== String(modal.dataset.caseId || "") ||
+          existing.editorGeneration !== state.editorGeneration) {
+        state.caseStateRecovery = {
+          ownerId: String(modal.dataset.ownerId || ""),
+          studyId: String(modal.dataset.studyId || ""),
+          caseId: String(modal.dataset.caseId || ""),
+          caseVersion: Number(modal.dataset.caseVersion) || 0,
+          editorGeneration: state.editorGeneration,
+          loadGeneration: state.studyLoadGeneration,
+          checking: false
+        };
+      }
+      modal.querySelectorAll("[data-conflict-resolution-action]").forEach((button) => { button.disabled = true; });
       notice.hidden = false;
       notice.textContent =
-        "Newer Study data arrived while this review is open. Your review and entered choices are unchanged; refresh the evidence before resolving.";
+        "Newer Study or conflict information is available. This review is out of date; your editor and entered choices are unchanged. Close this review to access the newer-version controls.";
+      notice.appendChild(makeConflictCenterButton("Close review", () => closeConflictCenter(modal), true));
+      updateStudyActionAvailability();
+      void verifyCaseStateRecovery(state.caseStateRecovery, verifiedCase);
+    }
+  }
+
+  function caseStateRecoveryIsCurrent(recovery) {
+    return Boolean(recovery && state.caseStateRecovery === recovery &&
+      String(state.loadedStudyUserId || "") === recovery.ownerId &&
+      String(window.UserData?.getLiveAuthenticatedUserId?.() || "") === recovery.ownerId &&
+      String(state.activeStudyId || "") === recovery.studyId &&
+      state.editorGeneration === recovery.editorGeneration &&
+      state.studyLoadGeneration === recovery.loadGeneration && hasCurrentStudyOwnerAuthorization());
+  }
+
+  function renderCaseStateRecoveryNotice() {
+    const recovery = state.caseStateRecovery;
+    if (!caseStateRecoveryIsCurrent(recovery) || !els.status) return;
+    if (recovery.ready && state.remoteStudy) {
+      const modal = byId("study-conflict-center-modal");
+      if (modal && !modal.hidden && modal.dataset.evidenceStale === "true") {
+        updateStudyActionAvailability();
+        return;
+      }
+      renderStudyConflictNotice("another window or device");
+      return;
+    }
+    els.status.classList.remove("is-error", "is-success");
+    els.status.classList.add("is-conflict");
+    els.status.replaceChildren();
+    const text = document.createElement("span");
+    text.textContent = recovery.checking
+      ? "Conflict information changed. Checking the current saved Study; your editor and protected draft remain unchanged."
+      : "Conflict information changed but its current state could not be verified. Your editor and protected draft remain unchanged; Save and Delete are paused.";
+    const retry = makeConflictCenterButton("Check conflict status", () => void verifyCaseStateRecovery(recovery), true);
+    retry.disabled = recovery.checking;
+    els.status.append(text, retry);
+    updateStudyActionAvailability();
+  }
+
+  async function verifyCaseStateRecovery(recovery, verifiedCase = null) {
+    if (!caseStateRecoveryIsCurrent(recovery) || recovery.checking) return;
+    recovery.checking = true;
+    renderCaseStateRecoveryNotice();
+    try {
+      const conflictCase = verifiedCase || await fetchConflictReviewCaseOnce(recovery.ownerId, recovery.caseId);
+      if (!caseStateRecoveryIsCurrent(recovery)) return;
+      if (!conflictCase || String(conflictCase.id || "") !== recovery.caseId ||
+          String(conflictCase.userId || "") !== recovery.ownerId ||
+          String(conflictCase.studyId || "") !== recovery.studyId ||
+          Number(conflictCase.caseVersion) < recovery.caseVersion) throw new Error("Conflict state could not be verified.");
+      const currentCase = state.durableConflictCases.get(durableConflictStudyKey(recovery.ownerId, recovery.studyId));
+      if (currentCase && String(currentCase.id || "") !== recovery.caseId &&
+          ["open", "deferred"].includes(String(currentCase.status || ""))) {
+        if (String(currentCase.userId || "") !== recovery.ownerId ||
+            String(currentCase.studyId || "") !== recovery.studyId ||
+            !Number.isInteger(Number(currentCase.caseVersion)) || Number(currentCase.caseVersion) < 1) {
+          throw new Error("A different conflict could not be verified.");
+        }
+        state.caseStateRecovery = null;
+        renderDurableStudyConflictNotice();
+        return;
+      }
+      if (["open", "deferred"].includes(String(conflictCase.status || ""))) {
+        state.durableConflictCases.set(durableConflictStudyKey(recovery.ownerId, recovery.studyId), conflictCase);
+        state.caseStateRecovery = null;
+        renderDurableStudyConflictNotice();
+        return;
+      }
+      if (String(conflictCase.status || "") !== "resolved" ||
+          Number(conflictCase.caseVersion) <= recovery.caseVersion) throw new Error("Conflict state could not be verified.");
+      const result = await fetchJson(`/api/studies/${encodeURIComponent(recovery.studyId)}`);
+      if (!caseStateRecoveryIsCurrent(recovery)) return;
+      const latest = window.UserData.assertServerStudyOwner(result?.study, recovery.ownerId, recovery.studyId);
+      const latestVersion = Number(latest.version);
+      if (!Number.isInteger(latestVersion) || latestVersion < 1 ||
+          latestVersion < (Number(conflictCase.remoteStudy?.version) || 0) ||
+          latestVersion < (Number(state.activeStudyVersion) || 0)) throw new Error("Saved Study version could not be verified.");
+      const latestCase = state.durableConflictCases.get(durableConflictStudyKey(recovery.ownerId, recovery.studyId));
+      if (latestCase && String(latestCase.id || "") !== recovery.caseId &&
+          ["open", "deferred"].includes(String(latestCase.status || ""))) {
+        if (String(latestCase.userId || "") !== recovery.ownerId ||
+            String(latestCase.studyId || "") !== recovery.studyId ||
+            !Number.isInteger(Number(latestCase.caseVersion)) || Number(latestCase.caseVersion) < 1) {
+          throw new Error("A different conflict could not be verified.");
+        }
+        state.caseStateRecovery = null;
+        renderDurableStudyConflictNotice();
+        return;
+      }
+      if (latestCase && String(latestCase.id || "") === recovery.caseId) {
+        state.durableConflictCases.delete(durableConflictStudyKey(recovery.ownerId, recovery.studyId));
+      }
+      state.remoteStudy = latest;
+      recovery.ready = true;
+    } catch (_) {
+      // Missing or unavailable evidence is not proof of resolution. Remain fail-closed.
+    } finally {
+      recovery.checking = false;
+      if (caseStateRecoveryIsCurrent(recovery)) renderCaseStateRecoveryNotice();
     }
   }
 
@@ -950,6 +1105,10 @@
   }
 
   function requestDurableConflictOperation(conflictCase, operation, extra = {}) {
+    if (byId("study-conflict-center-modal")?.dataset.evidenceStale === "true") {
+      setStatus("This conflict review is out of date. Close it and review the newer information.", "error", 0);
+      return;
+    }
     if (operation === "keep_both" && !extra.keepBothTitle) {
       setStatus("Keep both as separate Studies requires an explicit duplicate title.", "error", 0);
       return;
@@ -1014,7 +1173,7 @@
     evidenceChangeNotice.dataset.conflictCenterEvidenceStale = "true";
     evidenceChangeNotice.setAttribute("role", "status");
     titleWrap.append(title, summary, evidenceChangeNotice);
-    header.append(titleWrap, makeConflictCenterButton("Close", () => { modal.hidden = true; }, true));
+    header.append(titleWrap, makeConflictCenterButton("Close", () => closeConflictCenter(modal), true));
     const snapshots = document.createElement("div");
     snapshots.className = "study-conflict-snapshots";
     appendConflictSnapshot(snapshots, "Base version", conflictCase.baseStudy, null);
@@ -1056,12 +1215,20 @@
       }
       requestDurableConflictOperation(conflictCase, "merge_changes", { mergedStudy: { ...current, id: conflictCase.studyId } });
     });
+    [...actions.querySelectorAll("button"), keepBoth, merge].forEach((button) => { button.dataset.conflictResolutionAction = "true"; });
     panel.append(header, snapshots, keepBothTitle, actions, keepBoth, merge);
     modal.dataset.ownerId = String(context.ownerId || "");
     modal.dataset.studyId = String(context.studyId || "");
     modal.dataset.caseId = String(conflictCase.id || "");
+    modal.dataset.caseVersion = String(conflictCase.caseVersion);
     modal.dataset.editorGeneration = String(context.editorGeneration);
+    delete modal.dataset.evidenceStale;
     modal.hidden = false;
+    const current = getActiveDurableConflictCase();
+    if (!current || String(current.id || "") !== String(conflictCase.id || "") ||
+        Number(current.caseVersion) !== Number(conflictCase.caseVersion)) {
+      flagOpenDurableConflictCenterEvidenceChange();
+    }
   }
 
   function conflictOperationKey(conflictCase, operation, extra) {
@@ -1434,12 +1601,25 @@
     return true;
   }
 
-  function applyLatestRemoteStudy() {
+  async function applyLatestRemoteStudy() {
     if (!state.remoteStudy || state.remoteStudy.deleted) return;
 
     const latest = state.remoteStudy;
+    const ownerId = String(state.loadedStudyUserId || "");
+    const draft = state.protectedStudyDraft || state.retainedProtectedStudyDraft;
     applyIncomingStudy(latest, "Latest version loaded.");
     updateStudyActionAvailability();
+    const editorGeneration = state.editorGeneration;
+    const loadGeneration = state.studyLoadGeneration;
+    try {
+      const retained = retainedProtectedDraftMatchesActiveStudy(draft, ownerId, latest.id)
+        ? draft : await getRetainedProtectedDraftForStudy(ownerId, latest.id);
+      if (state.editorGeneration !== editorGeneration || state.studyLoadGeneration !== loadGeneration ||
+          String(state.activeStudyId || "") !== String(latest.id) || String(state.loadedStudyUserId || "") !== ownerId) return;
+      await showRetainedProtectedDraftIfCurrent(retained, ownerId, latest.id);
+    } catch (error) {
+      console.warn("Could not check the retained protected draft after loading the latest Study.", error);
+    }
   }
 
   function showStudyConflictDialog(sourceLabel = "another device") {
@@ -2486,8 +2666,26 @@
   let studyAuthRetryTimer = null;
   let studyAuthRetryCount = 0;
   let activeStudyRemoteCheckPromise = null;
+  let activeConflictReviewCheckPromise = null;
+  let activeConflictReviewFetch = null;
+  let conflictReviewCheckKey = "";
+  let conflictReviewCheckNextAt = 0;
+  let conflictReviewCheckFailures = 0;
 
   const STUDY_AUTH_RETRY_LIMIT = 6;
+
+  function fetchConflictReviewCaseOnce(ownerId, caseId) {
+    const key = `${ownerId}\u0000${caseId}`;
+    if (activeConflictReviewFetch) {
+      if (activeConflictReviewFetch.key === key) return activeConflictReviewFetch.promise;
+      return Promise.reject(new Error("Another conflict case check is already in progress."));
+    }
+    const request = { key, promise: null };
+    request.promise = Promise.resolve().then(() => window.UserData.fetchStudyConflictCase(ownerId, caseId))
+      .finally(() => { if (activeConflictReviewFetch === request) activeConflictReviewFetch = null; });
+    activeConflictReviewFetch = request;
+    return request.promise;
+  }
 
   function getSharedStudyAuthState() {
     return (
@@ -2594,6 +2792,7 @@
       state.managedTagId = "";
       state.activeStudyId = null;
       state.activeStudyVersion = null;
+      state.caseStateRecovery = null;
       state.remoteStudy = null;
       state.referencedScripturesStale = false;
       state.referencedScripturesRemoteStudy = null;
@@ -3463,6 +3662,7 @@
       loadedVersion >= 0
         ? loadedVersion
         : null;
+    state.caseStateRecovery = null;
     state.remoteStudy = null;
     state.isSaving = false;
     state.persistedStudyConflict = null;
@@ -4064,6 +4264,17 @@
       if (!activeUserId || String(detail.userId || "") !== activeUserId) return;
 
       const conflictCase = detail.conflictCase || null;
+      const openModal = byId("study-conflict-center-modal");
+      if (openModal && !openModal.hidden && String(openModal.dataset.ownerId || "") === activeUserId &&
+          String(openModal.dataset.studyId || "") === String(state.activeStudyId || "") &&
+          String(openModal.dataset.editorGeneration || "") === String(state.editorGeneration) &&
+          ((conflictCase && String(conflictCase.studyId || "") === String(openModal.dataset.studyId || "") &&
+            (String(conflictCase.id || "") !== String(openModal.dataset.caseId || "") ||
+             Number(conflictCase.caseVersion) !== Number(openModal.dataset.caseVersion) ||
+             !["open", "deferred"].includes(String(conflictCase.status || "")))) ||
+           (!conflictCase && String(detail.caseId || "") === String(openModal.dataset.caseId || "")))) {
+        flagOpenDurableConflictCenterEvidenceChange();
+      }
       if (conflictCase) {
         const conflictKey = durableConflictStudyKey(
           conflictCase.userId,
@@ -4130,7 +4341,69 @@
     }
   }
 
+  async function checkOpenConflictReview() {
+    const modal = byId("study-conflict-center-modal");
+    const activeCase = getActiveDurableConflictCase();
+    if (document.hidden || state.isSaving || state.isResolvingDurableConflict ||
+        !sharedAuthIsSignedInOnline() || studyDeskConnectionUnavailable() ||
+        !hasCurrentStudyOwnerAuthorization() || !isOpenDurableConflictCenterForCurrentStudy() ||
+        !modal || modal.dataset.evidenceStale === "true" || !activeCase ||
+        !window.UserData?.fetchStudyConflictCase) return;
+    const context = {
+      ownerId: String(modal.dataset.ownerId || ""), studyId: String(modal.dataset.studyId || ""),
+      caseId: String(modal.dataset.caseId || ""), caseVersion: Number(modal.dataset.caseVersion),
+      editorGeneration: state.editorGeneration, loadGeneration: state.studyLoadGeneration
+    };
+    if (!context.caseId || !Number.isInteger(context.caseVersion) || context.caseVersion < 1 ||
+        String(activeCase.id || "") !== context.caseId) return;
+    const key = `${context.ownerId}\u0000${context.studyId}\u0000${context.caseId}\u0000${context.editorGeneration}`;
+    if (conflictReviewCheckKey !== key) {
+      conflictReviewCheckKey = key;
+      conflictReviewCheckNextAt = 0;
+      conflictReviewCheckFailures = 0;
+    }
+    if (activeConflictReviewCheckPromise || Date.now() < conflictReviewCheckNextAt) return;
+    const current = () => !document.hidden && !state.isSaving && !state.isResolvingDurableConflict &&
+      sharedAuthIsSignedInOnline() && !studyDeskConnectionUnavailable() &&
+      hasCurrentStudyOwnerAuthorization() && isOpenDurableConflictCenterForCurrentStudy() &&
+      modal === byId("study-conflict-center-modal") && modal.dataset.evidenceStale !== "true" &&
+      String(modal.dataset.ownerId || "") === context.ownerId &&
+      String(modal.dataset.studyId || "") === context.studyId &&
+      String(modal.dataset.caseId || "") === context.caseId &&
+      Number(modal.dataset.caseVersion) === context.caseVersion &&
+      state.editorGeneration === context.editorGeneration && state.studyLoadGeneration === context.loadGeneration;
+    activeConflictReviewCheckPromise = (async () => {
+      try {
+        const freshCase = await fetchConflictReviewCaseOnce(context.ownerId, context.caseId);
+        if (!current()) return;
+        if (!freshCase || String(freshCase.id || "") !== context.caseId ||
+            String(freshCase.userId || "") !== context.ownerId || String(freshCase.studyId || "") !== context.studyId ||
+            !Number.isInteger(Number(freshCase.caseVersion)) || Number(freshCase.caseVersion) < context.caseVersion ||
+            !["open", "deferred", "resolved"].includes(String(freshCase.status || ""))) {
+          throw new Error("The current conflict case could not be verified.");
+        }
+        conflictReviewCheckFailures = 0;
+        conflictReviewCheckNextAt = Date.now() + STUDY_SYNC_POLL_MS;
+        if (Number(freshCase.caseVersion) !== context.caseVersion ||
+            !["open", "deferred"].includes(String(freshCase.status || "")) ||
+            durableConflictRemoteEvidenceAdvanced(activeCase, freshCase)) {
+          flagOpenDurableConflictCenterEvidenceChange(freshCase);
+        }
+      } catch (_) {
+        if (current()) {
+          conflictReviewCheckFailures += 1;
+          conflictReviewCheckNextAt = Date.now() + Math.min(120000, STUDY_SYNC_POLL_MS * (2 ** Math.min(conflictReviewCheckFailures - 1, 3)));
+        }
+      } finally {
+        activeConflictReviewCheckPromise = null;
+      }
+    })();
+    return activeConflictReviewCheckPromise;
+  }
+
   async function checkForRemoteStudyUpdate() {
+    // Case changes can require review even when there is no newer saved Study version.
+    void checkOpenConflictReview();
     if (
       !state.activeStudyId ||
       state.isSaving ||
@@ -4143,10 +4416,6 @@
       return;
     }
 
-    if (activeStudyRemoteCheckPromise) {
-      return activeStudyRemoteCheckPromise;
-    }
-
     const requestedStudyId = String(state.activeStudyId);
     const requestedUserId = String(
       window.UserData?.getLiveAuthenticatedUserId?.() || ""
@@ -4154,6 +4423,10 @@
 
     if (!requestedUserId) {
       return;
+    }
+
+    if (activeStudyRemoteCheckPromise) {
+      return activeStudyRemoteCheckPromise;
     }
 
     const isCurrentRequest = () => (
@@ -5647,6 +5920,10 @@
 
 
   async function saveStudy() {
+    if (state.caseStateRecovery) {
+      renderCaseStateRecoveryNotice();
+      return;
+    }
     const data = collectStudyData();
     const saveContext = captureEditorSaveContext(data);
 
@@ -6120,6 +6397,10 @@
 
   async function deleteStudy() {
     if (!state.activeStudyId) return;
+    if (state.caseStateRecovery) {
+      renderCaseStateRecoveryNotice();
+      return;
+    }
 
     if (state.persistedStudyConflict) {
       renderPersistedStudyConflictNotice();
