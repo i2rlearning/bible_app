@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Preparing the application</title>
+</head>
+<body>
+  <main>
+    <h1>Preparing the application</h1>
+    <p id="status" role="status" aria-live="polite">Please wait while the application gets ready.</p>
+  </main>
+  <script>
+    // This page is only for the controlled v12 cutover. Remove it, its manifest
+    // entry and the matching worker activation handler in the next release.
+    // Preserve unsaved work and close every other application tab before opening it.
+    (() => {
+      "use strict";
+      const release = "phase6-1-20261223";
+      const status = document.getElementById("status");
+      let running = false;
+
+      function ask(worker, type, extra = {}) {
+        return new Promise(resolve => {
+          const channel = new MessageChannel();
+          const timeout = setTimeout(() => { channel.port1.close(); resolve(null); }, 2500);
+          channel.port1.onmessage = event => {
+            clearTimeout(timeout);
+            channel.port1.close();
+            resolve(event.data);
+          };
+          try { worker.postMessage({ type, ...extra }, [channel.port2]); }
+          catch (_error) { clearTimeout(timeout); channel.port1.close(); resolve(null); }
+        });
+      }
+
+      async function start() {
+        if (running) return;
+        running = true;
+        status.textContent = "Please wait while the application gets ready.";
+        let timeout;
+        try {
+          if (!("serviceWorker" in navigator)) throw new Error("The application cannot be prepared in this browser.");
+          const prepared = new Promise(async (resolve, reject) => {
+            let registration;
+            let inspecting = false;
+            let inspectAgain = false;
+            let settled = false;
+            const watched = new WeakSet();
+            const finish = (error) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              if (error) reject(error); else resolve();
+            };
+            const inspect = async () => {
+              if (settled || !registration) return;
+              if (inspecting) { inspectAgain = true; return; }
+              inspecting = true;
+              try {
+                const active = registration.active;
+                if (active?.state === "activated") {
+                  const identity = await ask(active, "app-shell-release-check");
+                  if (settled) return;
+                  if (identity?.verified === true && identity.release === release && registration.active === active) {
+                    finish();
+                    return;
+                  }
+                }
+                const waiting = registration.waiting;
+                if (waiting) {
+                  const identity = await ask(waiting, "app-shell-release-check");
+                  if (settled) return;
+                  if (identity?.verified === true && identity.release === release && registration.waiting === waiting) {
+                    const result = await ask(waiting, "app-shell-controlled-v12-cutover", { release });
+                    if (!result?.accepted) finish(new Error("Close other application tabs and try again."));
+                  }
+                }
+              } catch (_error) {
+                finish(new Error("The application could not be prepared."));
+              } finally {
+                inspecting = false;
+                if (inspectAgain && !settled) { inspectAgain = false; queueMicrotask(inspect); }
+              }
+            };
+            const watch = worker => {
+              if (!worker || watched.has(worker)) return;
+              watched.add(worker);
+              worker.addEventListener("statechange", () => {
+                // Waiting/active references may be updated after the state event.
+                setTimeout(inspect, 0);
+              });
+            };
+            timeout = setTimeout(() => finish(new Error("The application could not be prepared. Check your connection and try again.")), 30000);
+            try {
+              registration = await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
+              if (settled) return;
+              registration.addEventListener("updatefound", () => { watch(registration.installing); void inspect(); });
+              navigator.serviceWorker.addEventListener("controllerchange", inspect);
+              navigator.serviceWorker.addEventListener("message", event => {
+                if (event.data?.type === "app-shell-active") void inspect();
+              });
+              watch(registration.installing);
+              watch(registration.waiting);
+              watch(registration.active);
+              void registration.update().catch(() => {});
+              void inspect();
+            } catch (_error) {
+              finish(new Error("The application could not be prepared. Check your connection and try again."));
+            }
+          });
+          await prepared;
+          window.location.replace("/index.html");
+        } catch (error) {
+          status.textContent = error?.message || "The application could not be prepared. Check your connection and try again.";
+          running = false;
+        }
+      }
+
+      window.addEventListener("online", start);
+      void start();
+    })();
+  </script>
+</body>
+</html>

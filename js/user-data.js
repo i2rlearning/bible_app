@@ -34,11 +34,13 @@
  */
 
 window.UserData = (() => {
+  const authorizationOnly = document.currentScript?.dataset.userDataMode === "authorization-only";
   const ENTITY_QUILL_NOTE = "quill_note";
   const ENTITY_MINI_EDITOR_PAGE = "mini_editor_page";
   const ENTITY_STUDY = "study";
   const ENTITY_STUDY_CATEGORY = "study_category";
   const ENTITY_STUDY_CONFLICT_CASE = "study_conflict_case";
+  const ENTITY_MY_NOTES_GROUP = "my_notes_group";
   const DEVICE_ID_STORAGE_KEY = "BibleAppDeviceId";
   const LAST_VERIFIED_USER_META_KEY = "phase4LastVerifiedUserId";
   const PENDING_REMOTE_LOGOUT_META_KEY = "pendingRemoteLogoutUserId";
@@ -46,20 +48,45 @@ window.UserData = (() => {
 
   let flushPromise = null;
   let flushTimer = null;
+  let flushRequestedWhileRunning = false;
   let catchUpPromise = null;
   let catchUpTimer = null;
   const studyConflictProfileWriteQueues = new Map();
   let studyIdentityGeneration = 0;
   let observedStudyOwner = "";
   const verifiedStudyResponses = new WeakMap();
-  window.addEventListener("auth-state-changed", (event) => {
-    const detail = event.detail || {};
-    const owner = detail.signedIn === true && detail.logoutPending !== true
-      ? String(detail.userId || getLiveAuthenticatedUserId() || "") : "";
+  const verifiedRemoteResponses = new WeakMap();
+  const verifiedIdentityResponses = new WeakSet();
+  const identityVerificationPromises = new Map();
+  const serverAuthenticationProbes = new Map();
+  let serverAuthenticationProbeEpoch = 0;
+  function invalidateServerAuthenticationProbes() {
+    serverAuthenticationProbeEpoch += 1;
+    serverAuthenticationProbes.clear();
+  }
+  window.addEventListener("offline", invalidateServerAuthenticationProbes);
+  window.addEventListener("app-connectivity-changed", (event) => {
+    const state = event.detail || {};
+    if (state.browserOnline === false || state.appReachable === false || state.connectionIssue === true) {
+      invalidateServerAuthenticationProbes();
+    }
+  });
+  function noteEmergencyOwnerTransition(owner) {
+    owner = String(owner || "");
     if (owner !== observedStudyOwner) {
+      invalidateServerAuthenticationProbes();
       observedStudyOwner = owner;
       studyIdentityGeneration += 1;
     }
+  }
+  window.addEventListener("auth-state-changed", (event) => {
+    const detail = event.detail || {};
+    if (detail.logoutPending === true || detail.signedIn !== true || detail.state === "checking") {
+      invalidateServerAuthenticationProbes();
+    }
+    const owner = detail.signedIn === true && detail.logoutPending !== true
+      ? String(detail.userId || getLiveAuthenticatedUserId() || "") : "";
+    noteEmergencyOwnerTransition(owner);
   });
 
   function now() {
@@ -127,12 +154,20 @@ window.UserData = (() => {
     return userId ? String(userId) : "";
   }
 
+  function ownerContextChanged(message) {
+    const error = new Error(message || "The owner authorization changed.");
+    error.code = "STUDY_OWNER_CONTEXT_CHANGED";
+    return error;
+  }
+
   async function studyOwnerFetch(userId, url, options = {}) {
     const owner = String(userId || "");
     const generation = studyIdentityGeneration;
     if (!owner || getLiveAuthenticatedUserId() !== owner) throw new Error("The Study owner changed before the request.");
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
     await requireAuthorizedStudyOwner(owner);
-    if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) throw new Error("The Study owner changed before the request.");
+    if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration ||
+        authorizationGeneration !== await requireUserOfflineDB().getAuthorizationGeneration()) throw new Error("The Study owner changed before the request.");
     const response = await fetch(url, {
       ...options,
       headers: { ...(options.headers || {}), "X-Study-Expected-Owner": owner }
@@ -143,24 +178,62 @@ window.UserData = (() => {
       throw error;
     }
     await requireAuthorizedStudyOwner(owner);
-    if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) throw new Error("The Study owner changed during the request.");
+    if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration ||
+        authorizationGeneration !== await requireUserOfflineDB().getAuthorizationGeneration()) throw new Error("The Study owner changed during the request.");
     const path = new URL(url, window.location.href).pathname;
     const studyPath = path.match(/^\/api\/studies(?:\/([0-9a-f-]+))?$/i);
-    if (response.ok && studyPath) {
+    if (typeof response.json === "function") {
       const readJson = response.json.bind(response);
       response.json = async () => {
         const body = await readJson();
-        await requireAuthorizedStudyOwner(owner);
-        if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration) throw new Error("The Study owner changed during the response.");
+        let currentAuthorizationGeneration;
+        try {
+          await requireAuthorizedStudyOwner(owner);
+          currentAuthorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+        }
+        catch (_error) { throw ownerContextChanged("The Study owner changed during the response."); }
+        if (getLiveAuthenticatedUserId() !== owner || generation !== studyIdentityGeneration ||
+            authorizationGeneration !== currentAuthorizationGeneration) throw ownerContextChanged("The Study owner changed during the response.");
+        const proof = { owner, generation, authorizationGeneration };
+        for (const item of [body, body?.note, body?.page, body?.category, body?.categories,
+          ...(Array.isArray(body?.categories) ? body.categories : [])]) {
+          if (item && typeof item === "object") verifiedRemoteResponses.set(item, { ...proof, snapshot: cloneLocalValue(item) });
+        }
         const studies = Array.isArray(body?.studies) ? body.studies : body?.study ? [body.study] : [];
-        for (const study of studies) {
+        if (response.ok && studyPath) for (const study of studies) {
           assertServerStudyOwner(study, owner, studyPath[1] || "");
-          verifiedStudyResponses.set(study, { owner, generation, snapshot: cloneLocalValue(study) });
+          verifiedStudyResponses.set(study, { owner, generation, authorizationGeneration, snapshot: cloneLocalValue(study) });
         }
         return body;
       };
     }
     return response;
+  }
+
+  function requireVerifiedRemoteResponse(value, owner) {
+    const proof = value && typeof value === "object" ? verifiedRemoteResponses.get(value) : null;
+    if (!proof || proof.owner !== owner || proof.generation !== studyIdentityGeneration ||
+        !Number.isSafeInteger(proof.authorizationGeneration) || JSON.stringify(proof.snapshot) !== JSON.stringify(value)) {
+      throw new Error("The response no longer has a valid owner context.");
+    }
+    return proof;
+  }
+
+  function requireVerifiedStudyResponse(study, owner) {
+    const proof = study && typeof study === "object" ? verifiedStudyResponses.get(study) : null;
+    if (!proof || proof.owner !== owner || proof.generation !== studyIdentityGeneration ||
+        !Number.isSafeInteger(proof.authorizationGeneration) || JSON.stringify(proof.snapshot) !== JSON.stringify(study)) {
+      throw new Error("The Study response no longer has a valid owner context.");
+    }
+    return proof;
+  }
+
+  async function requireCurrentRemoteProof(proof) {
+    await requireAuthorizedStudyOwner(proof.owner);
+    if (getLiveAuthenticatedUserId() !== proof.owner || proof.generation !== studyIdentityGeneration ||
+        proof.authorizationGeneration !== await requireUserOfflineDB().getAuthorizationGeneration()) {
+      throw new Error("The owner changed before the response could be applied.");
+    }
   }
 
   function assertServerStudyOwner(study, owner, expectedStudyId = "") {
@@ -172,7 +245,7 @@ window.UserData = (() => {
     return study;
   }
 
-  async function rememberVerifiedAuthenticatedUser(userId) {
+  async function rememberVerifiedAuthenticatedUser(userId, generation) {
     const db = requireUserOfflineDB();
     const verifiedUserId = String(userId || "");
 
@@ -180,41 +253,40 @@ window.UserData = (() => {
       return null;
     }
 
-    const existing = await db.getProfile(verifiedUserId);
+    if (!Number.isSafeInteger(generation)) return null;
+    return db.updateAuthorizationState("remember", verifiedUserId, generation, getDeviceId());
+  }
 
-    if (existing?.pendingRemoteLogout === true) {
-      const lastVerified = await db.getMeta(
-        LAST_VERIFIED_USER_META_KEY
-      );
-
-      if (String(lastVerified?.value || "") === verifiedUserId) {
-        await db.setMeta(LAST_VERIFIED_USER_META_KEY, "");
-      }
-
-      return null;
+  async function verifyServerIdentity(expectedOwner = "") {
+    const generation = await requireUserOfflineDB().getAuthorizationGeneration();
+    const expected = String(expectedOwner || ""), transition = studyIdentityGeneration;
+    const key = JSON.stringify([generation, transition]);
+    if (identityVerificationPromises.has(key)) {
+      const proof = await identityVerificationPromises.get(key);
+      return proof && (!expected || proof.owner === expected) ? proof : null;
     }
+    const verification = (async () => {
+      const response = await fetch("/api/me", { method: "GET", credentials: "include", cache: "no-store" });
+      if (!response.ok || response.redirected) return null;
+      const body = await readJsonSafely(response), owner = String(body?.user?.id || "");
+      if (!owner || generation !== await requireUserOfflineDB().getAuthorizationGeneration() ||
+          transition !== studyIdentityGeneration) return null;
+      const proof = Object.freeze({ owner, generation });
+      verifiedIdentityResponses.add(proof);
+      return proof;
+    })();
+    identityVerificationPromises.set(key, verification);
+    try { const proof = await verification; return proof && (!expected || proof.owner === expected) ? proof : null; }
+    finally { if (identityVerificationPromises.get(key) === verification) identityVerificationPromises.delete(key); }
+  }
 
-    const deviceId = getDeviceId();
-    const timestamp = now();
-
-    const profile = {
-      ...(existing || {}),
-      userId: verifiedUserId,
-      deviceId,
-      createdAt: Number(existing?.createdAt) || timestamp,
-      lastVerifiedAt: timestamp,
-      pendingRemoteLogout: false,
-      logoutRequestedAt: null,
-      updatedAt: timestamp
-    };
-
-    await db.putProfile(profile);
-    await db.setMeta(
-      LAST_VERIFIED_USER_META_KEY,
-      verifiedUserId
-    );
-
-    return profile;
+  async function establishAuthorizedOwner(userId, generation, proof) {
+    const owner = String(userId || "");
+    if (!owner || !Number.isSafeInteger(generation) || !proof || !verifiedIdentityResponses.has(proof) ||
+        proof.owner !== owner || proof.generation !== generation) return null;
+    const live = getLiveAuthenticatedUserId();
+    if (live && live !== owner) return null;
+    return requireUserOfflineDB().updateAuthorizationState("transition", owner, generation, getDeviceId());
   }
 
   async function rememberCurrentAuthenticatedUser() {
@@ -224,7 +296,10 @@ window.UserData = (() => {
       return null;
     }
 
-    return rememberVerifiedAuthenticatedUser(userId);
+    const proof = await verifyServerIdentity();
+    if (!proof || proof.owner !== userId) return null;
+    const established = await establishAuthorizedOwner(userId, proof.generation, proof);
+    return established ? rememberVerifiedAuthenticatedUser(userId, established.generation) : null;
   }
 
   function wait(delayMs) {
@@ -236,48 +311,55 @@ window.UserData = (() => {
   async function serverConfirmsAuthenticatedUser(expectedUserId) {
     const normalizedUserId = String(expectedUserId || "");
 
-    if (!normalizedUserId || !canTryServer()) {
+    if (!normalizedUserId || !canTryServer() || getLiveAuthenticatedUserId() !== normalizedUserId) {
       return false;
     }
 
     try {
-      /*
-       * Browser connectivity can recover slightly before Clerk's server-side
-       * session is ready again. Confirm the protected API session before
-       * sending queued private mutations so they are never mistaken for an
-       * unauthenticated navigation request.
-       */
-      const statusResponse = await fetch("/api/auth-status", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store"
-      });
-
-      if (!statusResponse.ok) {
-        return false;
+      const db = requireUserOfflineDB();
+      const epoch = serverAuthenticationProbeEpoch;
+      const identityGeneration = studyIdentityGeneration;
+      const generation = await db.getAuthorizationGeneration();
+      const isCurrent = async () => {
+        if (epoch !== serverAuthenticationProbeEpoch || identityGeneration !== studyIdentityGeneration ||
+            getLiveAuthenticatedUserId() !== normalizedUserId || !canTryServer()) return false;
+        const state = String(window.getCurrentAuthUIState?.() || "");
+        if (["checking", "logout-pending", "signed-out-online", "signed-out-offline"].includes(state)) return false;
+        const context = await db.getAuthorizationContext(normalizedUserId);
+        const currentGeneration = await db.getAuthorizationGeneration();
+        return epoch === serverAuthenticationProbeEpoch && identityGeneration === studyIdentityGeneration &&
+          getLiveAuthenticatedUserId() === normalizedUserId && canTryServer() &&
+          !["checking", "logout-pending", "signed-out-online", "signed-out-offline"].includes(String(window.getCurrentAuthUIState?.() || "")) &&
+          context.generation === generation && context.activeOwner === normalizedUserId &&
+          !context.pending && context.profile?.pendingRemoteLogout !== true &&
+          generation === currentGeneration;
+      };
+      if (!await isCurrent()) return false;
+      const key = JSON.stringify([normalizedUserId, generation, identityGeneration, epoch]);
+      let probe = serverAuthenticationProbes.get(key);
+      if (!probe) {
+        probe = (async () => {
+          // Connectivity may return before the server-side session is ready.
+          const statusResponse = await fetch("/api/auth-status", {
+            method: "GET", credentials: "include", cache: "no-store"
+          });
+          if (!statusResponse.ok) return false;
+          const status = await readJsonSafely(statusResponse);
+          if (status?.signedIn !== true || !await isCurrent()) return false;
+          const meResponse = await fetch("/api/me", {
+            method: "GET", credentials: "include", cache: "no-store"
+          });
+          if (!meResponse.ok || meResponse.redirected) return false;
+          const me = await readJsonSafely(meResponse);
+          return String(me?.user?.id || "") === normalizedUserId;
+        })();
+        serverAuthenticationProbes.set(key, probe);
+        probe.finally(() => {
+          if (serverAuthenticationProbes.get(key) === probe) serverAuthenticationProbes.delete(key);
+        }).catch(() => {});
       }
-
-      const status = await readJsonSafely(statusResponse);
-
-      if (status?.signedIn !== true) {
-        return false;
-      }
-
-      const meResponse = await fetch("/api/me", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store"
-      });
-
-      if (!meResponse.ok || meResponse.redirected) {
-        return false;
-      }
-
-      const me = await readJsonSafely(meResponse);
-
-      return (
-        String(me?.user?.id || "") === normalizedUserId
-      );
+      const confirmed = await probe;
+      return confirmed && await isCurrent();
     } catch (_error) {
       return false;
     }
@@ -285,13 +367,30 @@ window.UserData = (() => {
 
   async function waitForServerAuthenticatedUser(expectedUserId) {
     const retryDelays = [0, 300, 600, 900, 1200, 1600];
+    const epoch = serverAuthenticationProbeEpoch;
+    const identityGeneration = studyIdentityGeneration;
+    let authorizationGeneration;
+    try {
+      authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+    } catch (_error) {
+      return false;
+    }
 
     for (const delayMs of retryDelays) {
       if (delayMs > 0) {
         await wait(delayMs);
       }
 
-      if (!canTryServer()) {
+      let currentGeneration;
+      try {
+        currentGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+      } catch (_error) {
+        return false;
+      }
+      if (!canTryServer() || epoch !== serverAuthenticationProbeEpoch ||
+          identityGeneration !== studyIdentityGeneration ||
+          getLiveAuthenticatedUserId() !== String(expectedUserId || "") ||
+          authorizationGeneration !== currentGeneration) {
         return false;
       }
 
@@ -309,6 +408,7 @@ window.UserData = (() => {
 
 
   async function markLogoutPending(userId = "") {
+    invalidateServerAuthenticationProbes();
     const db = requireUserOfflineDB();
     const requestedUserId = String(
       userId ||
@@ -321,39 +421,20 @@ window.UserData = (() => {
       return null;
     }
 
-    const existing = await db.getProfile(requestedUserId);
-    const timestamp = now();
+    return db.updateAuthorizationState("logout", requestedUserId, null, getDeviceId());
+  }
 
-    const profile = {
-      ...(existing || {}),
-      userId: requestedUserId,
-      deviceId: existing?.deviceId || getDeviceId(),
-      createdAt: Number(existing?.createdAt) || timestamp,
-      pendingRemoteLogout: true,
-      logoutRequestedAt: timestamp,
-      updatedAt: timestamp
-    };
-
-    await db.putProfile(profile);
-    await db.setMeta(
-      PENDING_REMOTE_LOGOUT_META_KEY,
-      requestedUserId
-    );
-
-    const lastVerified = await db.getMeta(
-      LAST_VERIFIED_USER_META_KEY
-    );
-
-    if (
-      String(lastVerified?.value || "") ===
-      requestedUserId
-    ) {
-      await db.setMeta(
-        LAST_VERIFIED_USER_META_KEY,
-        ""
-      );
+  async function markVerifiedOfflineLogoutPending() {
+    invalidateServerAuthenticationProbes();
+    const db = requireUserOfflineDB();
+    const generation = await db.getAuthorizationGeneration();
+    const owner = await getLastVerifiedUserId();
+    await requireAuthorizedStudyOwner(owner);
+    if (getLiveAuthenticatedUserId() || window.getCurrentAuthUIState?.() !== "signed-in-offline") {
+      throw new Error("The offline owner could not be verified for logout.");
     }
-
+    const profile = await db.updateAuthorizationState("logout-verified-offline", owner, generation, getDeviceId());
+    if (!profile) throw new Error("The offline owner changed before logout was recorded.");
     return profile;
   }
 
@@ -385,7 +466,7 @@ window.UserData = (() => {
     return profile?.pendingRemoteLogout === true;
   }
 
-  async function clearPendingRemoteLogout(userId = "") {
+  async function clearPendingRemoteLogout(userId = "", generation) {
     const db = requireUserOfflineDB();
     const requestedUserId = String(
       userId ||
@@ -397,32 +478,8 @@ window.UserData = (() => {
       return;
     }
 
-    const existing = await db.getProfile(
-      requestedUserId
-    );
-
-    if (existing) {
-      await db.putProfile({
-        ...existing,
-        pendingRemoteLogout: false,
-        logoutRequestedAt: null,
-        updatedAt: now()
-      });
-    }
-
-    const pending = await db.getMeta(
-      PENDING_REMOTE_LOGOUT_META_KEY
-    );
-
-    if (
-      String(pending?.value || "") ===
-      requestedUserId
-    ) {
-      await db.setMeta(
-        PENDING_REMOTE_LOGOUT_META_KEY,
-        ""
-      );
-    }
+    if (!Number.isSafeInteger(generation)) return false;
+    return Boolean(await db.updateAuthorizationState("clear", requestedUserId, generation, getDeviceId()));
   }
 
 
@@ -493,6 +550,14 @@ window.UserData = (() => {
       throw new Error("Cannot cache Quill notes without a verified userId.");
     }
 
+    if (String(serverNote?.user_id || "") !== verifiedUserId) {
+      throw new Error("The server notes do not belong to the authorized owner.");
+    }
+    const proof = requireVerifiedRemoteResponse(serverNote, verifiedUserId);
+    const identityGeneration = studyIdentityGeneration;
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    if (identityGeneration !== studyIdentityGeneration) throw new Error("The notes owner changed during caching.");
+
     const mapped = mapServerQuillNote(serverNote, fallbackIdentity);
 
     if (!mapped?.pageKey) {
@@ -506,6 +571,7 @@ window.UserData = (() => {
     // storage is intentionally preserved during code rollbacks and updates.
     // Never destroy that local work merely because an online server copy loaded.
     if (existing && protectedLocalStatuses.has(existing.syncStatus)) {
+      await requireCurrentRemoteProof(proof);
       return existing;
     }
 
@@ -528,8 +594,12 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putQuillNote(record);
-    return record;
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    if (identityGeneration !== studyIdentityGeneration) throw new Error("The notes owner changed during caching.");
+    const result = await db.applyAuthorizedRemoteEntity(verifiedUserId, ENTITY_QUILL_NOTE, mapped.pageKey, record, proof.authorizationGeneration);
+    if (result.unauthorized) throw new Error("The notes authorization changed during caching.");
+    await requireCurrentRemoteProof(proof);
+    return result.applied ? record : result.record;
   }
 
   async function deleteCachedQuillNote(userId, identity = {}) {
@@ -552,11 +622,11 @@ window.UserData = (() => {
     }
 
     if (pageKey) {
-      await db.deleteQuillNote(verifiedUserId, pageKey);
+      await db.applyRemoteQuillNoteAtomically(verifiedUserId, pageKey, null);
     }
 
     if (chapterMatch?.pageKey && chapterMatch.pageKey !== pageKey) {
-      await db.deleteQuillNote(verifiedUserId, chapterMatch.pageKey);
+      await db.applyRemoteQuillNoteAtomically(verifiedUserId, chapterMatch.pageKey, null);
     }
   }
 
@@ -678,6 +748,14 @@ window.UserData = (() => {
       throw new Error("Cannot cache mini-editor state without a verified userId.");
     }
 
+    if (String(serverPage?.user_id || "") !== verifiedUserId) {
+      throw new Error("The server annotations do not belong to the authorized owner.");
+    }
+    const proof = requireVerifiedRemoteResponse(serverPage, verifiedUserId);
+    const identityGeneration = studyIdentityGeneration;
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    if (identityGeneration !== studyIdentityGeneration) throw new Error("The annotations owner changed during caching.");
+
     const mapped = mapServerMiniEditorPage(serverPage, fallbackIdentity);
 
     if (!mapped?.pageKey) {
@@ -697,6 +775,7 @@ window.UserData = (() => {
 
     // Do not destroy unsynchronized work that may remain from an earlier run.
     if (existing && protectedLocalStatuses.has(existing.syncStatus)) {
+      await requireCurrentRemoteProof(proof);
       return existing;
     }
 
@@ -722,8 +801,12 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putMiniEditorPage(record);
-    return record;
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    if (identityGeneration !== studyIdentityGeneration) throw new Error("The annotations owner changed during caching.");
+    const result = await db.applyAuthorizedRemoteEntity(verifiedUserId, ENTITY_MINI_EDITOR_PAGE, mapped.pageKey, record, proof.authorizationGeneration);
+    if (result.unauthorized) throw new Error("The annotations authorization changed during caching.");
+    await requireCurrentRemoteProof(proof);
+    return result.applied ? record : result.record;
   }
 
   async function deleteCachedMiniEditorPage(userId, identity = {}) {
@@ -769,16 +852,16 @@ window.UserData = (() => {
     }
 
     if (pageKey) {
-      await db.deleteMiniEditorPage(verifiedUserId, pageKey);
+      await db.applyRemoteMiniEditorAtomically(verifiedUserId, pageKey, null);
     }
 
     if (
       pageMatch?.pageKey &&
       pageMatch.pageKey !== pageKey
     ) {
-      await db.deleteMiniEditorPage(
+      await db.applyRemoteMiniEditorAtomically(
         verifiedUserId,
-        pageMatch.pageKey
+        pageMatch.pageKey, null
       );
     }
   }
@@ -829,6 +912,7 @@ window.UserData = (() => {
       return null;
     }
     assertServerStudyOwner(serverStudy, verifiedUserId, studyId);
+    const proof = requireVerifiedStudyResponse(serverStudy, verifiedUserId);
     await requireAuthorizedStudyOwner(verifiedUserId);
 
     const existing =
@@ -837,11 +921,7 @@ window.UserData = (() => {
         studyId
       );
 
-    if (existing && !isUsableCachedStudy(existing, verifiedUserId)) {
-      const proof = verifiedStudyResponses.get(serverStudy);
-      if (!proof || proof.owner !== verifiedUserId || proof.generation !== studyIdentityGeneration) return null;
-      return refreshLegacyStudyAtomically(db, verifiedUserId, studyId, proof);
-    }
+    const legacyRefresh = Boolean(existing && !isUsableCachedStudy(existing, verifiedUserId));
 
     const protectedLocalStatuses = new Set([
       "pending",
@@ -863,7 +943,7 @@ window.UserData = (() => {
     }
 
     const normalizedStudy =
-      cloneLocalValue(serverStudy);
+      cloneLocalValue(proof.snapshot);
 
     const version =
       Number(normalizedStudy.version) || 0;
@@ -891,8 +971,15 @@ window.UserData = (() => {
     };
 
     await requireAuthorizedStudyOwner(verifiedUserId);
-    await db.putStudy(record);
-    return record;
+    if (proof.generation !== studyIdentityGeneration) throw new Error("The Study owner changed during caching.");
+    const result = await db.applyAuthorizedRemoteEntity(verifiedUserId, ENTITY_STUDY, studyId, record,
+      proof.authorizationGeneration, { allowLegacyRefresh: legacyRefresh });
+    if (result.unauthorized) throw new Error("The Study authorization changed during caching.");
+    await requireAuthorizedStudyOwner(verifiedUserId);
+    if (proof.generation !== studyIdentityGeneration ||
+        proof.authorizationGeneration !== await db.getAuthorizationGeneration()) throw new Error("The Study owner changed during caching.");
+    if (!result.applied && result.record && !isUsableCachedStudy(result.record, verifiedUserId)) return null;
+    return result.applied ? record : result.record;
   }
 
   async function cacheStudiesFromServer(
@@ -904,8 +991,10 @@ window.UserData = (() => {
         ? serverStudies
         : [];
 
-    studies.forEach((study) => assertServerStudyOwner(study, userId));
+    const proofs = studies.map((study) => { assertServerStudyOwner(study, userId); return requireVerifiedStudyResponse(study, String(userId || "")); });
     await requireAuthorizedStudyOwner(userId);
+    if (proofs.length && (proofs.some(proof => proof.authorizationGeneration !== proofs[0].authorizationGeneration) ||
+        proofs[0].authorizationGeneration !== await requireUserOfflineDB().getAuthorizationGeneration())) throw ownerContextChanged();
 
     const cached = [];
 
@@ -969,6 +1058,17 @@ window.UserData = (() => {
     return results.filter((record) => isUsableCachedStudy(record, verifiedUserId));
   }
 
+  async function listStudyRecoveryConditions(userId) {
+    const owner = String(userId || "");
+    await requireAuthorizedStudyOwner(owner);
+    const records = await requireUserOfflineDB().listStudies(owner);
+    await requireAuthorizedStudyOwner(owner);
+    return records.filter(record => record?.studyRecovery && String(record.userId || "") === owner &&
+      String(record.studyRecovery.ownerId || "") === owner && String(record.studyRecovery.studyId || "") === String(record.studyId || "") &&
+      (!record.study?.userId || String(record.study.userId) === owner) && (!record.study?.id || String(record.study.id) === String(record.studyId)))
+      .map(record => ({ ...record.studyRecovery }));
+  }
+
   function isUsableCachedStudy(record, owner) {
     if (!record || String(record.userId || "") !== String(owner || "")) return false;
     const snapshots = [record.study, record.baseStudy, record.conflictRemote].filter(Boolean);
@@ -977,47 +1077,6 @@ window.UserData = (() => {
     // Legacy server-backed records without embedded ownership cannot be proven
     // safe; retain them on disk. Local unsynced creations remain recoverable.
     return Boolean(record.study?.userId || (Number(record.serverVersion) === 0 && ["pending", "sending"].includes(record.syncStatus)));
-  }
-
-  async function refreshLegacyStudyAtomically(db, owner, studyId, proof) {
-    assertServerStudyOwner(proof.snapshot, owner, studyId);
-    await requireAuthorizedStudyOwner(owner);
-    if (getLiveAuthenticatedUserId() !== owner || proof.generation !== studyIdentityGeneration) return null;
-    const database = await db.open();
-    await requireAuthorizedStudyOwner(owner);
-    if (getLiveAuthenticatedUserId() !== owner || proof.generation !== studyIdentityGeneration) return null;
-
-    // Check the Study and its outbox in one transaction so a concurrent local
-    // edit cannot be replaced between the clean-state check and the write.
-    return new Promise((resolve, reject) => {
-      const tx = database.transaction([db.STORES.studies, db.STORES.outbox], "readwrite");
-      const studies = tx.objectStore(db.STORES.studies);
-      const currentRequest = studies.index("by_user_study").get([owner, studyId]);
-      const outboxRequest = tx.objectStore(db.STORES.outbox).index("by_user_entity").getAll([owner, ENTITY_STUDY, studyId]);
-      let current, outbox, result = null, currentReady = false, outboxReady = false;
-      const finishReads = () => {
-        if (!currentReady || !outboxReady) return;
-        const snapshots = [current?.study, current?.baseStudy, current?.conflictRemote].filter(Boolean);
-        const invalid = snapshots.some(item =>
-          (item.userId != null && item.userId !== "" && String(item.userId) !== owner) ||
-          (item.id != null && item.id !== "" && String(item.id) !== studyId));
-        if (getLiveAuthenticatedUserId() !== owner || proof.generation !== studyIdentityGeneration ||
-            !current || String(current.userId || "") !== owner || String(current.studyId || "") !== studyId ||
-            current.syncStatus !== "clean" || !(Number(current.serverVersion) > 0) || current.deleted ||
-            current.study?.userId || current.conflictRemote || current.conflictCaseId ||
-            invalid || outbox.length) return;
-        const snapshot = cloneLocalValue(proof.snapshot);
-        const version = Number(snapshot.version) || 0;
-        result = { ...current, userId: owner, studyId, study: snapshot, baseStudy: cloneLocalValue(snapshot),
-          baseVersion: version, serverVersion: version, serverUpdatedAt: snapshot.updatedAt || null,
-          localUpdatedAt: now(), syncStatus: "clean", conflictRemote: null, deleted: false };
-        studies.put(result);
-      };
-      currentRequest.onsuccess = () => { current = currentRequest.result; currentReady = true; finishReads(); };
-      outboxRequest.onsuccess = () => { outbox = outboxRequest.result || []; outboxReady = true; finishReads(); };
-      tx.oncomplete = () => resolve(result);
-      tx.onabort = tx.onerror = () => reject(tx.error || new Error("Could not safely refresh the legacy Study cache."));
-    });
   }
 
   async function refreshStudyCacheFromServer() {
@@ -1113,32 +1172,9 @@ window.UserData = (() => {
     ) {
       return null;
     }
-
-    const existing =
-      await db.getStudyCategory(
-        verifiedUserId,
-        categoryId
-      );
-
-    const protectedLocalStatuses =
-      new Set([
-        "pending",
-        "sending",
-        "conflict"
-      ]);
-
-    /*
-     * A server refresh must never overwrite a Category that has local work
-     * waiting to synchronize or a conflict waiting for user resolution.
-     */
-    if (
-      existing &&
-      protectedLocalStatuses.has(
-        existing.syncStatus
-      )
-    ) {
-      return existing;
-    }
+    if (String(serverCategory.userId || "") !== verifiedUserId) throw new Error("The Category belongs to a different owner.");
+    const proof = requireVerifiedRemoteResponse(serverCategory, verifiedUserId);
+    await requireCurrentRemoteProof(proof);
 
     const normalizedCategory =
       cloneLocalValue(
@@ -1151,7 +1187,6 @@ window.UserData = (() => {
       ) || 0;
 
     const record = {
-      ...(existing || {}),
       userId: verifiedUserId,
       deviceId: getDeviceId(),
       categoryId,
@@ -1175,11 +1210,10 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putStudyCategory(
-      record
-    );
-
-    return record;
+    const result = await db.applyAuthorizedRemoteEntity(verifiedUserId, ENTITY_STUDY_CATEGORY, categoryId, record, proof.authorizationGeneration);
+    if (result.unauthorized) throw new Error("The Category authorization changed during caching.");
+    await requireCurrentRemoteProof(proof);
+    return result.record;
   }
 
   async function cacheStudyCategoriesFromServer(
@@ -1197,6 +1231,12 @@ window.UserData = (() => {
     if (!verifiedUserId) {
       return [];
     }
+
+    const proof = requireVerifiedRemoteResponse(categories, verifiedUserId);
+    if (categories.some(category => String(category?.userId || "") !== verifiedUserId || !category?.id)) {
+      throw new Error("The Category list contains an invalid owner or identity.");
+    }
+    await requireCurrentRemoteProof(proof);
 
     const cached = [];
     const serverCategoryIds =
@@ -1244,12 +1284,18 @@ window.UserData = (() => {
           record.syncStatus
         )
       ) {
-        await db.deleteStudyCategory(
+        const deletion = await db.applyAuthorizedRemoteEntity(
           verifiedUserId,
-          record.categoryId
+          ENTITY_STUDY_CATEGORY,
+          record.categoryId,
+          null,
+          proof.authorizationGeneration
         );
+        if (deletion.unauthorized) throw new Error("The Category authorization changed during caching.");
       }
     }
+
+    await requireCurrentRemoteProof(proof);
 
     return cached;
   }
@@ -1395,15 +1441,14 @@ window.UserData = (() => {
     const live = String(getLiveAuthenticatedUserId() || "");
     if (!owner || ["logout-pending", "signed-out-online", "signed-out-offline", "checking"].includes(authState) ||
         (live && live !== owner) || (!live && authState !== "signed-in-offline")) {
-      throw new Error("A matching authorized Study owner is required.");
+      throw ownerContextChanged("A matching authorized Study owner is required.");
     }
     const db = requireUserOfflineDB();
     let timeout;
-    let profile, pending, lastVerified;
+    let context;
     try {
-      [profile, pending, lastVerified] = await Promise.race([
-        Promise.all([db.getProfile(owner), getPendingRemoteLogoutUserId(),
-          getLastVerifiedUserId()]),
+      context = await Promise.race([
+        db.getAuthorizationContext(owner).then(async value => ({ ...value, currentGeneration: await db.getAuthorizationGeneration() })),
         new Promise((_, reject) => { timeout = window.setTimeout(() => {
           const error = new Error("Study owner verification timed out.");
           error.code = "STUDY_OWNER_VERIFICATION_TIMEOUT";
@@ -1415,15 +1460,32 @@ window.UserData = (() => {
     }
     const currentLive = String(getLiveAuthenticatedUserId() || "");
     const currentState = String(window.getCurrentAuthUIState?.() || "");
-    if (pending || profile?.pendingRemoteLogout === true ||
+    const { profile, pending, lastOwner: lastVerified, activeOwner, generation, currentGeneration } = context;
+    if (generation !== currentGeneration || pending || profile?.pendingRemoteLogout === true || activeOwner !== owner ||
         ["logout-pending", "signed-out-online", "signed-out-offline", "checking"].includes(currentState) ||
         (currentLive && currentLive !== owner) || (live && currentLive !== owner) ||
         (!currentLive && currentState !== "signed-in-offline") ||
         ((currentState === "signed-in-offline" || !currentLive) &&
           (String(lastVerified || "") !== owner || String(profile?.userId || "") !== owner || !profile?.lastVerifiedAt))) {
-      throw new Error("A matching authorized Study owner is required.");
+      throw ownerContextChanged("A matching authorized Study owner is required.");
     }
     return owner;
+  }
+
+  async function withEmergencyOwnerAuthorization(userId, isCurrent, action) {
+    const owner = String(userId || ""), generation = studyIdentityGeneration;
+    if (!owner || typeof isCurrent !== "function" || typeof action !== "function" || !isCurrent()) {
+      throw new Error("The original owner and editor context must be verified.");
+    }
+    await requireAuthorizedStudyOwner(owner);
+    const live = String(getLiveAuthenticatedUserId() || "");
+    const authState = String(window.getCurrentAuthUIState?.() || "");
+    if (generation !== studyIdentityGeneration || (live && live !== owner) ||
+        (!live && authState !== "signed-in-offline") ||
+        !["signed-in-online", "signed-in-offline"].includes(authState) || !isCurrent()) {
+      throw new Error("The owner or editor context changed before recovery.");
+    }
+    return action();
   }
 
   async function getReusablePendingMutation(userId, entityType, entityKey) {
@@ -1523,19 +1585,33 @@ window.UserData = (() => {
     }
   }
 
-  async function putQuillOutboxMutation(userId, noteRecord, operation) {
+  async function queueMyNotesGroupDeletion(userId, note) {
+    const owner = String(userId || ""), pageKey = String(note?.pageKey || "");
+    if (!owner || !pageKey) throw new Error("A verified owner and notes page are required.");
+    const db = requireUserOfflineDB();
+    await requireAuthorizedStudyOwner(owner);
+    const authorizationGeneration = await db.getAuthorizationGeneration();
+    const timestamp = now();
+    const mutation = {
+      mutationId: newUuid(), userId: owner, deviceId: getDeviceId(), entityType: ENTITY_MY_NOTES_GROUP,
+      entityKey: pageKey, operation: "delete", baseVersion: 0, localGeneration: newUuid(),
+      status: "pending", attemptCount: 0, createdAt: timestamp, updatedAt: timestamp, lastError: "",
+      payload: { pageKey, quillRecordId: String(note.quillRecordId || "0"),
+        quillVersion: Number(note.quillVersion || 0), miniEditorRecordId: String(note.miniEditorRecordId || "0"),
+        miniEditorVersion: Number(note.miniEditorVersion || 0) }
+    };
+    await db.queueAuthorizedMyNotesGroupDeletion(mutation, authorizationGeneration);
+    scheduleFlush(0);
+    return mutation;
+  }
+
+  async function putQuillOutboxMutation(userId, noteRecord, operation, authorizationGeneration) {
     const db = requireUserOfflineDB();
     const entityKey = String(noteRecord.pageKey || "");
-    const existing = await getReusablePendingMutation(
-      userId,
-      ENTITY_QUILL_NOTE,
-      entityKey
-    );
     const timestamp = now();
 
     const mutation = {
-      ...(existing || {}),
-      mutationId: existing?.mutationId || newUuid(),
+      mutationId: newUuid(),
       userId: String(userId),
       deviceId: getDeviceId(),
       entityType: ENTITY_QUILL_NOTE,
@@ -1555,18 +1631,19 @@ window.UserData = (() => {
             plainText: noteRecord.plainText || ""
           },
       status: "pending",
-      createdAt: Number(existing?.createdAt) || timestamp,
+      createdAt: timestamp,
       updatedAt: timestamp,
-      attemptCount: Number(existing?.attemptCount) || 0,
+      attemptCount: 0,
       lastError: ""
     };
 
-    await db.putOutboxMutation(mutation);
-    return mutation;
+    return db.queueQuillMutationAtomically(noteRecord, mutation, authorizationGeneration);
   }
 
   async function queueQuillNoteForSync(userId, input = {}) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = Object.prototype.hasOwnProperty.call(input, "authorizationGeneration")
+      ? input.authorizationGeneration : await db.getAuthorizationGeneration();
     const verifiedUserId = String(userId || "");
     const pageKey = String(input.pageKey || "");
 
@@ -1574,6 +1651,7 @@ window.UserData = (() => {
       throw new Error("A verified userId and pageKey are required to queue My Notes.");
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(verifiedUserId);
 
     let existing = await db.getQuillNote(verifiedUserId, pageKey);
@@ -1602,36 +1680,132 @@ window.UserData = (() => {
       bookChapterLabel: String(input.bookChapterLabel || existing?.bookChapterLabel || ""),
       quillDelta: input.quillDelta,
       plainText: String(input.plainText || ""),
+      editorFence: String(input.editorFence || ""),
       serverVersion:
         Number(existing?.serverVersion) ||
         Number(input.serverVersion) ||
         0,
       serverUpdatedAt: existing?.serverUpdatedAt || null,
       localUpdatedAt: now(),
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: false
     };
 
-    await db.putQuillNote(record);
-
     const operation = record.serverVersion > 0 ? "update" : "create";
     const mutation = await putQuillOutboxMutation(
       verifiedUserId,
       record,
-      operation
+      operation, authorizationGeneration
     );
+
+    if (mutation.recoveryRequired) record.recoveryRequired = true;
 
     return {
       userId: verifiedUserId,
       note: record,
       mutationId: mutation.mutationId,
+      recoveryRequired: mutation.recoveryRequired === true,
+      staleEditorContext: mutation.staleEditorContext === true,
       syncStatus: "pending"
     };
   }
 
+  async function reviewGroupedDeletionEdit(userId, entityType, pageKey, sourceId) {
+    const owner = String(userId || ""), key = String(pageKey || ""), generation = studyIdentityGeneration;
+    if (![ENTITY_QUILL_NOTE, ENTITY_MINI_EDITOR_PAGE].includes(entityType)) throw new Error("Unsupported retained edit.");
+    await requireAuthorizedStudyOwner(owner);
+    if (!navigator.onLine || getLiveAuthenticatedUserId() !== owner) throw new Error("Reconnect and sign in to review this edit.");
+    const db = requireUserOfflineDB(), context = await db.getAuthorizedMyNotesEditorContext(owner, key);
+    const entries = await db.listAuthorizedGroupedDeletionEdits(owner, entityType, key, context.authorizationGeneration);
+    const source = entries.find(item => item.mutationId === sourceId);
+    if (!source) throw new Error("The retained edit is no longer available.");
+    const field = entityType === ENTITY_QUILL_NOTE ? "note" : "page";
+    const route = entityType === ENTITY_QUILL_NOTE ? "/api/quill-notes" : "/api/mini-editor-page";
+    const response = await studyOwnerFetch(owner, `${route}?${new URLSearchParams({ pageKey: key })}`, { credentials: "include", cache: "no-store" });
+    if (!response.ok || response.redirected) throw new Error("The current server content could not be verified.");
+    const body = await readJsonSafely(response);
+    await requireAuthorizedStudyOwner(owner);
+    const current = await db.getAuthorizedMyNotesEditorContext(owner, key);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner ||
+        current.authorizationGeneration !== context.authorizationGeneration || current.fence !== context.fence) throw new Error("The owner or editor context changed during review.");
+    if (body?.ok !== true || !Object.prototype.hasOwnProperty.call(body, field)) throw new Error("The current server content could not be verified.");
+    const server = body[field];
+    if (server !== null && (!server || String(server.user_id || "") !== owner || String(server.page_key || "") !== key)) throw new Error("The server content belongs to a different owner or page.");
+    return { owner, entityType, pageKey: key, source: cloneLocalValue(source), server: cloneLocalValue(server), context };
+  }
+
+  async function applyReviewedGroupedDeletionEdit(userId, review) {
+    const owner = String(userId || "");
+    if (review?.owner !== owner || !review.source?.mutationId) throw new Error("The owner changed during recovery.");
+    const fresh = await reviewGroupedDeletionEdit(owner, review.entityType, review.pageKey, review.source.mutationId);
+    if (fresh.server !== null || JSON.stringify(fresh.source) !== JSON.stringify(review.source) ||
+        fresh.context.authorizationGeneration !== review.context.authorizationGeneration || fresh.context.fence !== review.context.fence) {
+      throw new Error("The server or retained edit changed. Review it again; local work remains saved.");
+    }
+    const timestamp = now(), mutation = { mutationId: newUuid(), userId: owner, deviceId: getDeviceId(),
+      entityType: review.entityType, entityKey: review.pageKey, operation: "create", baseVersion: 0,
+      payload: cloneLocalValue(fresh.source.payload), localGeneration: newUuid(), status: "pending",
+      createdAt: timestamp, updatedAt: timestamp, attemptCount: 0, lastError: "" };
+    await requireUserOfflineDB().queueAuthorizedGroupedDeletionRecovery(owner, review.entityType, review.pageKey,
+      fresh.context.authorizationGeneration, fresh.context.fence, fresh.source.mutationId, mutation);
+    scheduleFlush(0); return mutation;
+  }
+
+  async function reviewRecoveredQuillNote(userId, pageKey) {
+    const owner = String(userId || ""), key = String(pageKey || ""), generation = studyIdentityGeneration;
+    await requireAuthorizedStudyOwner(owner);
+    if (!navigator.onLine || getLiveAuthenticatedUserId() !== owner) throw new Error("Reconnect and sign in to review your saved notes.");
+    const db = requireUserOfflineDB(), record = await db.getQuillNote(owner, key);
+    if (!record?.recoveryRequired || !record.recoveryOriginalMutationId ||
+        record.recoveryOriginalMutationId !== record.recoveryAcknowledgedMutationId) {
+      throw new Error("The earlier change has not been confirmed. Your notes remain saved on this device.");
+    }
+    const response = await studyOwnerFetch(owner, `/api/quill-notes?${new URLSearchParams({ pageKey: key })}`, { credentials: "include", cache: "no-store" });
+    if (!response.ok || response.redirected) throw new Error("The saved server notes could not be verified.");
+    const body = await readJsonSafely(response);
+    await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The owner changed during recovery.");
+    const note = body?.note;
+    const deleted = record.recoveryReason === "grouped_deletion" && body?.ok === true && Object.prototype.hasOwnProperty.call(body, "note") && note === null;
+    if (!deleted && (!note || String(note.user_id || "") !== owner || String(note.page_key || "") !== key ||
+        !Number.isInteger(Number(note.version)) || Number(note.version) < 1)) {
+      throw new Error("The saved server notes are unavailable or belong to a different owner. Your local edit remains unchanged.");
+    }
+    return { owner, pageKey: key, localGeneration: record.localGeneration, originalMutationId: record.recoveryOriginalMutationId,
+      localText: record.plainText, serverNote: cloneLocalValue(note) };
+  }
+
+  async function applyReviewedQuillNote(userId, review) {
+    const owner = String(userId || ""), generation = studyIdentityGeneration;
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+    if (review?.owner !== owner) throw new Error("The owner changed during recovery.");
+    const fresh = await reviewRecoveredQuillNote(owner, review.pageKey);
+    if (fresh.localGeneration !== review.localGeneration || fresh.originalMutationId !== review.originalMutationId ||
+        JSON.stringify(fresh.serverNote) !== JSON.stringify(review.serverNote)) throw new Error("The notes changed since review. Review them again; your local edit is safe.");
+    const db = requireUserOfflineDB(), record = await db.getQuillNote(owner, review.pageKey);
+    await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The owner changed during recovery.");
+    const timestamp = now();
+    const mutation = { mutationId: newUuid(), userId: owner, deviceId: getDeviceId(), entityType: ENTITY_QUILL_NOTE,
+      entityKey: review.pageKey, operation: fresh.serverNote === null ? "create" : "update", baseVersion: fresh.serverNote === null ? 0 : Number(fresh.serverNote.version),
+      payload: { bibleVersionID: record?.bibleVersionID, bibleChapterID: record?.bibleChapterID, pageKey: review.pageKey,
+        pageUrl: record?.pageUrl || "", bibleName: record?.bibleName || "", bookChapterLabel: record?.bookChapterLabel || "",
+        quillDelta: record?.quillDelta, plainText: record?.plainText }, localGeneration: newUuid(),
+      status: "pending", createdAt: timestamp, updatedAt: timestamp, attemptCount: 0, lastError: "" };
+    if (fresh.serverNote === null) {
+      const context = await db.getAuthorizedMyNotesEditorContext(owner, review.pageKey);
+      if (generation !== studyIdentityGeneration || context.authorizationGeneration !== authorizationGeneration) throw new Error("The owner changed during recovery.");
+      await db.queueAuthorizedGroupedRecordRecovery(owner, ENTITY_QUILL_NOTE, review.pageKey, context.authorizationGeneration, context.fence, review.localGeneration, mutation);
+    } else await db.queueRecoveredQuillNoteAtomically(owner, review.pageKey, review.localGeneration, review.originalMutationId, fresh.serverNote, mutation, authorizationGeneration);
+    scheduleFlush(0); return mutation;
+  }
+
   async function queueQuillDeleteForSync(userId, input = {}) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = Object.prototype.hasOwnProperty.call(input, "authorizationGeneration")
+      ? input.authorizationGeneration : await db.getAuthorizationGeneration();
     const verifiedUserId = String(userId || "");
     const requestedPageKey = String(input.pageKey || "");
 
@@ -1639,6 +1813,7 @@ window.UserData = (() => {
       throw new Error("A verified userId and pageKey are required to queue a My Notes delete.");
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(verifiedUserId);
 
     let existing = await db.getQuillNote(
@@ -1665,13 +1840,7 @@ window.UserData = (() => {
       0;
 
     if (serverVersion <= 0) {
-      await removePendingMutationsForEntity(
-        verifiedUserId,
-        ENTITY_QUILL_NOTE,
-        entityKey
-      );
-
-      await db.deleteQuillNote(verifiedUserId, entityKey);
+      await db.discardUnsubmittedQuillNote(verifiedUserId, entityKey, input.editorFence, authorizationGeneration);
 
       return {
         userId: verifiedUserId,
@@ -1694,20 +1863,20 @@ window.UserData = (() => {
       bookChapterLabel: String(input.bookChapterLabel || existing?.bookChapterLabel || ""),
       quillDelta: null,
       plainText: "",
+      editorFence: String(input.editorFence || ""),
       serverVersion,
       serverUpdatedAt: existing?.serverUpdatedAt || null,
       localUpdatedAt: now(),
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: true
     };
 
-    await db.putQuillNote(tombstone);
-
     const mutation = await putQuillOutboxMutation(
       verifiedUserId,
       tombstone,
-      "delete"
+      "delete", authorizationGeneration
     );
 
     return {
@@ -1719,19 +1888,13 @@ window.UserData = (() => {
     };
   }
 
-  async function putMiniEditorOutboxMutation(userId, pageRecord, operation) {
+  async function putMiniEditorOutboxMutation(userId, pageRecord, operation, authorizationGeneration) {
     const db = requireUserOfflineDB();
     const entityKey = String(pageRecord.pageKey || "");
-    const existing = await getReusablePendingMutation(
-      userId,
-      ENTITY_MINI_EDITOR_PAGE,
-      entityKey
-    );
     const timestamp = now();
 
     const mutation = {
-      ...(existing || {}),
-      mutationId: existing?.mutationId || newUuid(),
+      mutationId: newUuid(),
       userId: String(userId),
       deviceId: getDeviceId(),
       entityType: ENTITY_MINI_EDITOR_PAGE,
@@ -1753,18 +1916,19 @@ window.UserData = (() => {
             hasTextFormats: Boolean(pageRecord.hasTextFormats)
           },
       status: "pending",
-      createdAt: Number(existing?.createdAt) || timestamp,
+      createdAt: timestamp,
       updatedAt: timestamp,
-      attemptCount: Number(existing?.attemptCount) || 0,
+      attemptCount: 0,
       lastError: ""
     };
 
-    await db.putOutboxMutation(mutation);
-    return mutation;
+    return db.queueMiniEditorMutationAtomically(pageRecord, mutation, authorizationGeneration);
   }
 
   async function queueMiniEditorPageForSync(userId, input = {}) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = Object.prototype.hasOwnProperty.call(input, "authorizationGeneration")
+      ? input.authorizationGeneration : await db.getAuthorizationGeneration();
     const verifiedUserId = String(userId || "");
     const pageKey = String(input.pageKey || "");
 
@@ -1772,6 +1936,7 @@ window.UserData = (() => {
       throw new Error("A verified userId and pageKey are required to queue annotations.");
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(verifiedUserId);
 
     let existing = await db.getMiniEditorPage(
@@ -1802,6 +1967,7 @@ window.UserData = (() => {
       bibleName: String(input.bibleName || existing?.bibleName || ""),
       bookChapterLabel: String(input.bookChapterLabel || existing?.bookChapterLabel || ""),
       miniEditorJson: input.miniEditorJson,
+      editorFence: String(input.editorFence || ""),
       hasHighlights: Boolean(input.hasHighlights),
       hasDrawings: Boolean(input.hasDrawings),
       hasTextFormats: Boolean(input.hasTextFormats),
@@ -1811,30 +1977,80 @@ window.UserData = (() => {
         0,
       serverUpdatedAt: existing?.serverUpdatedAt || null,
       localUpdatedAt: now(),
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: false
     };
 
-    await db.putMiniEditorPage(record);
-
     const operation = record.serverVersion > 0 ? "update" : "create";
     const mutation = await putMiniEditorOutboxMutation(
       verifiedUserId,
       record,
-      operation
+      operation, authorizationGeneration
     );
+
+    if (mutation.recoveryRequired) record.recoveryRequired = true;
 
     return {
       userId: verifiedUserId,
       page: record,
       mutationId: mutation.mutationId,
+      recoveryRequired: mutation.recoveryRequired === true,
+      staleEditorContext: mutation.staleEditorContext === true,
       syncStatus: "pending"
     };
   }
 
+  async function reviewRecoveredMiniEditor(userId, pageKey) {
+    const owner = String(userId || ""), key = String(pageKey || ""), generation = studyIdentityGeneration;
+    await requireAuthorizedStudyOwner(owner);
+    if (!navigator.onLine || getLiveAuthenticatedUserId() !== owner) throw new Error("Reconnect and sign in to review your saved annotations.");
+    const record = await requireUserOfflineDB().getMiniEditorPage(owner, key);
+    if (!record?.recoveryRequired || !record.recoveryOriginalMutationId || record.recoveryOriginalMutationId !== record.recoveryAcknowledgedMutationId) {
+      throw new Error("The earlier change has not been confirmed. Your annotations remain saved on this device.");
+    }
+    const response = await studyOwnerFetch(owner, `/api/mini-editor-page?${new URLSearchParams({ pageKey: key })}`, { credentials: "include", cache: "no-store" });
+    if (!response.ok || response.redirected) throw new Error("The saved server annotations could not be verified.");
+    const body = await readJsonSafely(response); await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The owner changed during recovery.");
+    const page = body?.page;
+    const deleted = record.recoveryReason === "grouped_deletion" && body?.ok === true && Object.prototype.hasOwnProperty.call(body, "page") && page === null;
+    if (!deleted && (!page || String(page.user_id || "") !== owner || String(page.page_key || "") !== key || !Number.isInteger(Number(page.version)) || Number(page.version) < 1)) {
+      throw new Error("The saved server annotations are unavailable or belong to a different owner. Your local edit remains unchanged.");
+    }
+    return { owner, pageKey: key, localGeneration: record.localGeneration, originalMutationId: record.recoveryOriginalMutationId,
+      localPage: cloneLocalValue(record), serverPage: cloneLocalValue(page) };
+  }
+
+  async function applyReviewedMiniEditor(userId, review) {
+    const owner = String(userId || ""), generation = studyIdentityGeneration;
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+    if (review?.owner !== owner) throw new Error("The owner changed during recovery.");
+    const fresh = await reviewRecoveredMiniEditor(owner, review.pageKey);
+    if (fresh.localGeneration !== review.localGeneration || fresh.originalMutationId !== review.originalMutationId ||
+        JSON.stringify(fresh.serverPage) !== JSON.stringify(review.serverPage)) throw new Error("The annotations changed since review. Review them again; your local edit is safe.");
+    const db = requireUserOfflineDB(), record = await db.getMiniEditorPage(owner, review.pageKey);
+    await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The owner changed during recovery.");
+    const timestamp = now(), mutation = { mutationId: newUuid(), userId: owner, deviceId: getDeviceId(), entityType: ENTITY_MINI_EDITOR_PAGE,
+      entityKey: review.pageKey, operation: fresh.serverPage === null ? "create" : "update", baseVersion: fresh.serverPage === null ? 0 : Number(fresh.serverPage.version),
+      payload: { bibleVersionID: record?.bibleVersionID, bibleChapterID: record?.bibleChapterID, pageKey: review.pageKey,
+        pageUrl: record?.pageUrl || "", bibleName: record?.bibleName || "", bookChapterLabel: record?.bookChapterLabel || "",
+        miniEditorJson: record?.miniEditorJson, hasHighlights: Boolean(record?.hasHighlights), hasDrawings: Boolean(record?.hasDrawings),
+        hasTextFormats: Boolean(record?.hasTextFormats) }, localGeneration: newUuid(), status: "pending", createdAt: timestamp, updatedAt: timestamp, attemptCount: 0, lastError: "" };
+    if (fresh.serverPage === null) {
+      const context = await db.getAuthorizedMyNotesEditorContext(owner, review.pageKey);
+      if (generation !== studyIdentityGeneration || context.authorizationGeneration !== authorizationGeneration) throw new Error("The owner changed during recovery.");
+      await db.queueAuthorizedGroupedRecordRecovery(owner, ENTITY_MINI_EDITOR_PAGE, review.pageKey, context.authorizationGeneration, context.fence, review.localGeneration, mutation);
+    } else await db.queueRecoveredMiniEditorAtomically(owner, review.pageKey, review.localGeneration, review.originalMutationId, fresh.serverPage, mutation, authorizationGeneration);
+    scheduleFlush(0); return mutation;
+  }
+
   async function queueMiniEditorDeleteForSync(userId, input = {}) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = Object.prototype.hasOwnProperty.call(input, "authorizationGeneration")
+      ? input.authorizationGeneration : await db.getAuthorizationGeneration();
     const verifiedUserId = String(userId || "");
     const requestedPageKey = String(input.pageKey || "");
 
@@ -1842,6 +2058,7 @@ window.UserData = (() => {
       throw new Error("A verified userId and pageKey are required to queue an annotation delete.");
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(verifiedUserId);
 
     let existing = await db.getMiniEditorPage(
@@ -1868,13 +2085,7 @@ window.UserData = (() => {
       0;
 
     if (serverVersion <= 0) {
-      await removePendingMutationsForEntity(
-        verifiedUserId,
-        ENTITY_MINI_EDITOR_PAGE,
-        entityKey
-      );
-
-      await db.deleteMiniEditorPage(verifiedUserId, entityKey);
+      await db.discardUnsubmittedMiniEditorPage(verifiedUserId, entityKey, input.editorFence, authorizationGeneration);
 
       return {
         userId: verifiedUserId,
@@ -1896,23 +2107,23 @@ window.UserData = (() => {
       bibleName: String(input.bibleName || existing?.bibleName || ""),
       bookChapterLabel: String(input.bookChapterLabel || existing?.bookChapterLabel || ""),
       miniEditorJson: null,
+      editorFence: String(input.editorFence || ""),
       hasHighlights: false,
       hasDrawings: false,
       hasTextFormats: false,
       serverVersion,
       serverUpdatedAt: existing?.serverUpdatedAt || null,
       localUpdatedAt: now(),
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: true
     };
 
-    await db.putMiniEditorPage(tombstone);
-
     const mutation = await putMiniEditorOutboxMutation(
       verifiedUserId,
       tombstone,
-      "delete"
+      "delete", authorizationGeneration
     );
 
     return {
@@ -1927,30 +2138,23 @@ window.UserData = (() => {
   async function putStudyCategoryOutboxMutation(
     userId,
     categoryRecord,
-    operation = "create"
+    operation = "create",
+    authorizationGeneration,
+    resolution = null
   ) {
     const db = requireUserOfflineDB();
     const entityKey =
       String(categoryRecord.categoryId || "");
 
-    const existing =
-      await getReusablePendingMutation(
-        userId,
-        ENTITY_STUDY_CATEGORY,
-        entityKey
-      );
-
     const timestamp = now();
+    categoryRecord.localGeneration = newUuid();
     const category =
       cloneLocalValue(
         categoryRecord.category || {}
       );
 
     const mutation = {
-      ...(existing || {}),
-      mutationId:
-        existing?.mutationId ||
-        newUuid(),
+      mutationId: newUuid(),
       userId: String(userId),
       deviceId: getDeviceId(),
       entityType:
@@ -1984,22 +2188,13 @@ window.UserData = (() => {
                   : 100
             },
       status: "pending",
-      createdAt:
-        Number(existing?.createdAt) ||
-        timestamp,
+      createdAt: timestamp,
       updatedAt: timestamp,
-      attemptCount:
-        Number(
-          existing?.attemptCount
-        ) || 0,
+      attemptCount: 0,
       lastError: ""
     };
 
-    await db.putOutboxMutation(
-      mutation
-    );
-
-    return mutation;
+    return db.queueStudyCategoryMutationAtomically(categoryRecord, mutation, authorizationGeneration, resolution);
   }
 
   async function queueStudyCategoryCreateForSync(
@@ -2007,6 +2202,7 @@ window.UserData = (() => {
     categoryInput = {}
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
 
@@ -2016,6 +2212,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -2091,15 +2288,11 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putStudyCategory(
-      record
-    );
-
     const mutation =
       await putStudyCategoryOutboxMutation(
         verifiedUserId,
         record,
-        "create"
+        "create", authorizationGeneration
       );
 
     dispatchUserDataEvent(
@@ -2135,6 +2328,7 @@ window.UserData = (() => {
     categoryInput = {}
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const categoryId =
@@ -2149,6 +2343,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -2189,12 +2384,9 @@ window.UserData = (() => {
       Number(categoryInput?.version) ||
       0;
 
-    const pendingMutation =
-      await getReusablePendingMutation(
-        verifiedUserId,
-        ENTITY_STUDY_CATEGORY,
-        categoryId
-      );
+    const categoryMutations = await db.listOutboxForEntity(
+      verifiedUserId, ENTITY_STUDY_CATEGORY, categoryId
+    );
 
     /*
      * A Category created offline can be edited again before its first sync.
@@ -2203,7 +2395,7 @@ window.UserData = (() => {
      */
     const pendingCreate =
       serverVersion === 0 &&
-      pendingMutation?.operation === "create";
+      categoryMutations.some(item => item.operation === "create" && ["pending", "sending"].includes(item.status));
 
     if (
       serverVersion < 1 &&
@@ -2264,18 +2456,15 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putStudyCategory(
-      record
-    );
-
     const mutation =
       await putStudyCategoryOutboxMutation(
         verifiedUserId,
         record,
         pendingCreate
           ? "create"
-          : "update"
+          : "update", authorizationGeneration
       );
+    if (mutation.recoveryRequired) record.recoveryRequired = true;
 
     dispatchUserDataEvent(
       "user-data-local-save",
@@ -2296,6 +2485,7 @@ window.UserData = (() => {
     return {
       userId: verifiedUserId,
       category: record,
+      recoveryRequired: mutation.recoveryRequired === true,
       mutationId:
         mutation.mutationId,
       syncStatus: "pending"
@@ -2303,11 +2493,64 @@ window.UserData = (() => {
   }
 
 
+  async function reviewRecoveredStudyCategory(userId, categoryId) {
+    const owner = String(userId || ""), id = String(categoryId || "");
+    const generation = studyIdentityGeneration;
+    await requireAuthorizedStudyOwner(owner);
+    if (!navigator.onLine || getLiveAuthenticatedUserId() !== owner) throw new Error("Reconnect and sign in to review the saved Category edit.");
+    const db = requireUserOfflineDB();
+    const record = await db.getStudyCategory(owner, id);
+    if (!record?.recoveryRequired || !record.recoveryOriginalMutationId ||
+        record.recoveryOriginalMutationId !== record.recoveryAcknowledgedMutationId) {
+      throw new Error("The earlier change has not been confirmed. Your Category edit remains saved on this device.");
+    }
+    const response = await studyOwnerFetch(owner, "/api/study-categories", { credentials: "include", cache: "no-store" });
+    if (!response.ok || response.redirected) throw new Error("The saved server Category could not be verified.");
+    const body = await readJsonSafely(response);
+    await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The Study owner changed during recovery.");
+    const matches = Array.isArray(body?.categories) ? body.categories.filter(item => String(item.id) === id) : [];
+    if (matches.length !== 1 || !Number.isInteger(Number(matches[0].version)) || Number(matches[0].version) < 1) {
+      throw new Error("The saved server Category is unavailable. Your local edit remains unchanged.");
+    }
+    return { owner, categoryId: id, localGeneration: record.localGeneration,
+      originalMutationId: record.recoveryOriginalMutationId, localName: record.category?.name,
+      serverCategory: cloneLocalValue(matches[0]) };
+  }
+
+  async function applyReviewedStudyCategory(userId, review) {
+    const owner = String(userId || ""), generation = studyIdentityGeneration;
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+    if (review?.owner !== owner) throw new Error("The Study owner changed during recovery.");
+    const fresh = await reviewRecoveredStudyCategory(owner, review.categoryId);
+    if (fresh.localGeneration !== review.localGeneration || fresh.originalMutationId !== review.originalMutationId ||
+        JSON.stringify(fresh.serverCategory) !== JSON.stringify(review.serverCategory)) {
+      throw new Error("The Category changed since review. Review it again; your edit remains saved locally.");
+    }
+    await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The Study owner changed during recovery.");
+    const db = requireUserOfflineDB();
+    const record = await db.getStudyCategory(owner, review.categoryId);
+    await requireAuthorizedStudyOwner(owner);
+    if (generation !== studyIdentityGeneration || getLiveAuthenticatedUserId() !== owner) throw new Error("The Study owner changed during recovery.");
+    const timestamp = now(), localGeneration = newUuid();
+    const mutation = { mutationId: newUuid(), userId: owner, deviceId: getDeviceId(),
+      entityType: ENTITY_STUDY_CATEGORY, entityKey: review.categoryId, operation: "update",
+      baseVersion: Number(fresh.serverCategory.version),
+      payload: { name: record?.category?.name, sortOrder: Number(record?.category?.sortOrder) },
+      localGeneration, status: "pending", createdAt: timestamp, updatedAt: timestamp, attemptCount: 0, lastError: "" };
+    await db.queueRecoveredStudyCategoryAtomically(owner, review.categoryId, review.localGeneration,
+      review.originalMutationId, fresh.serverCategory, mutation, authorizationGeneration);
+    scheduleFlush(0);
+    return mutation;
+  }
+
   async function queueStudyCategoryDeleteForSync(
     userId,
     categoryId
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedCategoryId =
@@ -2322,6 +2565,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -2371,15 +2615,11 @@ window.UserData = (() => {
       deleted: true
     };
 
-    await db.putStudyCategory(
-      tombstone
-    );
-
     const mutation =
       await putStudyCategoryOutboxMutation(
         verifiedUserId,
         tombstone,
-        "delete"
+        "delete", authorizationGeneration
       );
 
     dispatchUserDataEvent(
@@ -2415,6 +2655,7 @@ window.UserData = (() => {
     categoryId
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedCategoryId =
@@ -2429,6 +2670,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -2461,16 +2703,9 @@ window.UserData = (() => {
      * after this resolver is called by the user.
      */
     if (current.conflictRemoteDeleted === true) {
-      for (const item of outboxItems) {
-        await db.deleteOutboxMutation(
-          item.mutationId
-        );
-      }
 
-      await db.deleteStudyCategory(
-        verifiedUserId,
-        verifiedCategoryId
-      );
+
+      await db.applyAuthorizedStudyCategoryConflictResolution(verifiedUserId, verifiedCategoryId, authorizationGeneration, current, outboxItems, null);
 
       dispatchUserDataEvent(
         "user-data-conflict-resolved",
@@ -2518,11 +2753,6 @@ window.UserData = (() => {
       );
     }
 
-    for (const item of outboxItems) {
-      await db.deleteOutboxMutation(
-        item.mutationId
-      );
-    }
 
     const cleanRecord = {
       ...current,
@@ -2548,9 +2778,7 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putStudyCategory(
-      cleanRecord
-    );
+    await db.applyAuthorizedStudyCategoryConflictResolution(verifiedUserId, verifiedCategoryId, authorizationGeneration, current, outboxItems, cleanRecord);
 
     dispatchUserDataEvent(
       "user-data-conflict-resolved",
@@ -2574,6 +2802,7 @@ window.UserData = (() => {
     categoryId
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedCategoryId =
@@ -2588,6 +2817,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -2638,11 +2868,7 @@ window.UserData = (() => {
      * correctly starts from version 0.
      */
     if (current.conflictRemoteDeleted === true) {
-      for (const item of outboxItems) {
-        await db.deleteOutboxMutation(
-          item.mutationId
-        );
-      }
+
 
       const restoredCategory = {
         ...localCategory,
@@ -2671,15 +2897,11 @@ window.UserData = (() => {
         deleted: false
       };
 
-      await db.putStudyCategory(
-        restoredRecord
-      );
-
       const mutation =
         await putStudyCategoryOutboxMutation(
           verifiedUserId,
           restoredRecord,
-          "create"
+          "create", authorizationGeneration, { record: current, items: outboxItems }
         );
 
       dispatchUserDataEvent(
@@ -2740,11 +2962,7 @@ window.UserData = (() => {
      * stale retry from silently overwriting remote work without an explicit
      * conflict-resolution choice.
      */
-    for (const item of outboxItems) {
-      await db.deleteOutboxMutation(
-        item.mutationId
-      );
-    }
+
 
     const rebasedCategory = {
       ...localCategory,
@@ -2778,15 +2996,11 @@ window.UserData = (() => {
       deleted: false
     };
 
-    await db.putStudyCategory(
-      rebasedRecord
-    );
-
     const mutation =
       await putStudyCategoryOutboxMutation(
         verifiedUserId,
         rebasedRecord,
-        "update"
+        "update", authorizationGeneration, { record: current, items: outboxItems }
       );
 
     dispatchUserDataEvent(
@@ -2824,6 +3038,7 @@ window.UserData = (() => {
     categoryId
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedCategoryId =
@@ -2838,6 +3053,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -2891,11 +3107,6 @@ window.UserData = (() => {
         verifiedCategoryId
       );
 
-    for (const item of outboxItems) {
-      await db.deleteOutboxMutation(
-        item.mutationId
-      );
-    }
 
     const rebasedRecord = {
       ...current,
@@ -2921,15 +3132,11 @@ window.UserData = (() => {
       deleted: true
     };
 
-    await db.putStudyCategory(
-      rebasedRecord
-    );
-
     const mutation =
       await putStudyCategoryOutboxMutation(
         verifiedUserId,
         rebasedRecord,
-        "delete"
+        "delete", authorizationGeneration, { record: current, items: outboxItems }
       );
 
     dispatchUserDataEvent(
@@ -3127,6 +3334,7 @@ window.UserData = (() => {
     studyInput = {}
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
 
@@ -3180,20 +3388,19 @@ window.UserData = (() => {
       serverVersion: 0,
       serverUpdatedAt: null,
       localUpdatedAt: timestamp,
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: false
     };
 
     await requireAuthorizedStudyOwner(verifiedUserId);
-    await db.putStudy(record);
-
-    const mutation =
-      await putStudyOutboxMutation(
-        verifiedUserId,
-        record,
-        "create"
-      );
+    const queued = await db.queueStudyMutationIfNoConflictAtomically({
+        authorizationGeneration,
+      userId: verifiedUserId, studyId, record, operation: "create",
+      mutation: buildStudyOutboxMutationInput(verifiedUserId, record, "create"), updatedAt: timestamp
+    });
+    const mutation = queued.mutation;
 
     dispatchUserDataEvent(
       "user-data-local-save",
@@ -3226,6 +3433,7 @@ window.UserData = (() => {
     studyInput = {}
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const studyId =
@@ -3280,16 +3488,9 @@ window.UserData = (() => {
       Number(studyInput.version) ||
       0;
 
-    const pendingStudyMutation =
-      await getReusablePendingMutation(
-        verifiedUserId,
-        ENTITY_STUDY,
-        studyId
-      );
-
     const pendingCreate =
       serverVersion === 0 &&
-      pendingStudyMutation?.operation === "create";
+      studyOutboxItems.some(item => item.operation === "create" && ["pending", "sending"].includes(item.status));
 
     if (serverVersion < 1 && !pendingCreate) {
       throw new Error(
@@ -3327,6 +3528,7 @@ window.UserData = (() => {
         serverVersion,
       serverVersion,
       localUpdatedAt: now(),
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: false
@@ -3335,10 +3537,12 @@ window.UserData = (() => {
     await requireAuthorizedStudyOwner(verifiedUserId);
     const queued =
       await db.queueStudyMutationIfNoConflictAtomically({
+        authorizationGeneration,
         userId: verifiedUserId,
         studyId,
         record,
         operation: pendingCreate ? "create" : "update",
+        allowExistingCreate: pendingCreate,
         mutation: buildStudyOutboxMutationInput(
           verifiedUserId,
           record,
@@ -3366,6 +3570,7 @@ window.UserData = (() => {
     return {
       userId: verifiedUserId,
       study: queuedRecord,
+      recoveryRequired: queued.recoveryRequired === true,
       mutationId:
         mutation.mutationId,
       syncStatus: "pending"
@@ -3378,6 +3583,7 @@ window.UserData = (() => {
     studyId
   ) {
     const db = requireUserOfflineDB();
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedStudyId =
@@ -3447,6 +3653,7 @@ window.UserData = (() => {
       deviceId: getDeviceId(),
       studyId: verifiedStudyId,
       localUpdatedAt: now(),
+      localGeneration: newUuid(),
       syncStatus: "pending",
       conflictRemote: null,
       deleted: true
@@ -3455,6 +3662,7 @@ window.UserData = (() => {
     await requireAuthorizedStudyOwner(verifiedUserId);
     const queued =
       await db.queueStudyMutationIfNoConflictAtomically({
+        authorizationGeneration,
         userId: verifiedUserId,
         studyId: verifiedStudyId,
         record: tombstone,
@@ -3496,13 +3704,15 @@ window.UserData = (() => {
   async function resolveStudyConflictAtomicallyForUser(
     userId,
     studyId,
-    resolution
+    resolution,
+    authorizationGeneration
   ) {
     const db = requireUserOfflineDB();
     const result = await db.resolveStudyConflictAtomically({
       userId,
       studyId,
       resolution,
+      authorizationGeneration,
       deviceId: getDeviceId(),
       mutation: resolution === "use-synced"
         ? null
@@ -3550,6 +3760,7 @@ window.UserData = (() => {
     userId,
     studyId
   ) {
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedStudyId =
@@ -3564,6 +3775,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -3571,7 +3783,7 @@ window.UserData = (() => {
     return resolveStudyConflictAtomicallyForUser(
       verifiedUserId,
       verifiedStudyId,
-      "use-synced"
+      "use-synced", authorizationGeneration
     );
   }
 
@@ -3580,6 +3792,7 @@ window.UserData = (() => {
     userId,
     studyId
   ) {
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedStudyId =
@@ -3594,6 +3807,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -3601,7 +3815,7 @@ window.UserData = (() => {
     return resolveStudyConflictAtomicallyForUser(
       verifiedUserId,
       verifiedStudyId,
-      "keep-device"
+      "keep-device", authorizationGeneration
     );
   }
 
@@ -3610,6 +3824,7 @@ window.UserData = (() => {
     userId,
     studyId
   ) {
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
     const verifiedUserId =
       String(userId || "");
     const verifiedStudyId =
@@ -3624,6 +3839,7 @@ window.UserData = (() => {
       );
     }
 
+    await requireAuthorizedStudyOwner(verifiedUserId);
     await requirePreviouslyVerifiedLocalUser(
       verifiedUserId
     );
@@ -3631,7 +3847,7 @@ window.UserData = (() => {
     return resolveStudyConflictAtomicallyForUser(
       verifiedUserId,
       verifiedStudyId,
-      "keep-delete"
+      "keep-delete", authorizationGeneration
     );
   }
 
@@ -3671,6 +3887,7 @@ window.UserData = (() => {
     try {
       return await response.json();
     } catch (_error) {
+      if (_error?.code === "STUDY_OWNER_CONTEXT_CHANGED" || _error?.code === "STUDY_OWNER_MISMATCH") throw _error;
       return {};
     }
   }
@@ -4033,22 +4250,26 @@ window.UserData = (() => {
 
   async function markMutationPending(mutation, error) {
     const db = requireUserOfflineDB();
+    return db.returnAuthorizedClaimToPending(mutation, error?.message || error || "Synchronization failed");
+  }
 
-    await db.putOutboxMutation({
-      ...mutation,
-      status: "pending",
-      updatedAt: now(),
-      attemptCount: Number(mutation.attemptCount) || 0,
-      lastError: String(
-        error?.message ||
-        error ||
-        "Synchronization failed"
-      )
-    });
+  async function synchronizationPresentationIsCurrent(mutation) {
+    if (getLiveAuthenticatedUserId() !== mutation.userId) return false;
+    const context = await requireUserOfflineDB().getTrustedOfflineAuthorization();
+    return getLiveAuthenticatedUserId() === mutation.userId && context?.userId === mutation.userId &&
+      context.generation === mutation.authorizationGeneration;
   }
 
   async function markConflict(mutation, result) {
     const db = requireUserOfflineDB();
+    if (mutation.entityType === ENTITY_MY_NOTES_GROUP) {
+      const applied = await db.markAuthorizedMyNotesGroupConflict(mutation, result?.message);
+      if (applied && await synchronizationPresentationIsCurrent(mutation)) {
+        dispatchUserDataEvent("user-data-conflict", { userId: mutation.userId, entityType: mutation.entityType,
+          entityKey: mutation.entityKey, message: result?.message || "The notes changed before deletion." });
+      }
+      return applied;
+    }
     const latest =
       mutation.entityType === ENTITY_QUILL_NOTE
         ? (result?.latestNote || null)
@@ -4060,97 +4281,28 @@ window.UserData = (() => {
               ? (result?.latestCategory || null)
               : null;
 
-    if (mutation.entityType === ENTITY_STUDY) {
-      await db.markStudyMutationConflictAtomically({
-        userId: mutation.userId,
-        studyId: mutation.entityKey,
-        mutationId: mutation.mutationId,
-        latestStudy: latest ? cloneLocalValue(latest) : null,
-        message: result?.message || "A newer server version exists.",
-        updatedAt: now()
-      });
-
-      dispatchUserDataEvent("user-data-conflict", {
-        userId: mutation.userId,
-        entityType: ENTITY_STUDY,
-        entityKey: mutation.entityKey,
-        latestNote: null,
-        latestPage: null,
-        latestStudy: latest,
-        latestCategory: null,
-        remoteDeleted: result?.remoteDeleted === true
-      });
-      return;
-    }
-
-    await db.putOutboxMutation({
-      ...mutation,
-      status: "conflict",
-      updatedAt: now(),
-      lastError: String(
-        result?.message ||
-        "A newer server version exists."
-      )
-    });
-
-    if (mutation.entityType === ENTITY_QUILL_NOTE) {
-      const current = await db.getQuillNote(
-        mutation.userId,
-        mutation.entityKey
-      );
-
-      if (current) {
-        await db.putQuillNote({
-          ...current,
-          syncStatus: "conflict",
-          conflictRemote: latest,
-          localUpdatedAt: now()
-        });
-      }
-    } else if (
-      mutation.entityType === ENTITY_MINI_EDITOR_PAGE
-    ) {
-      const current = await db.getMiniEditorPage(
-        mutation.userId,
-        mutation.entityKey
-      );
-
-      if (current) {
-        await db.putMiniEditorPage({
-          ...current,
-          syncStatus: "conflict",
-          conflictRemote: latest,
-          localUpdatedAt: now()
-        });
-      }
-    } else if (
-      mutation.entityType === ENTITY_STUDY_CATEGORY
-    ) {
-      const current =
-        await db.getStudyCategory(
-          mutation.userId,
-          mutation.entityKey
-        );
-
-      if (current) {
-        await db.putStudyCategory({
-          ...current,
-          syncStatus: "conflict",
-          conflictRemote:
-            latest
-              ? cloneLocalValue(latest)
-              : null,
-          conflictRemoteDeleted:
-            result?.remoteDeleted === true,
-          localUpdatedAt: now()
-        });
+    if (latest) {
+      if (mutation.entityType === ENTITY_STUDY) {
+        assertServerStudyOwner(latest, mutation.userId, mutation.entityKey);
+      } else if (mutation.entityType === ENTITY_STUDY_CATEGORY) {
+        if (String(latest.userId || "") !== mutation.userId || String(latest.id || "") !== mutation.entityKey) {
+          throw new Error("The conflict response did not match the Category owner and ID.");
+        }
+      } else if (String(latest.user_id || "") !== mutation.userId || String(latest.page_key || "") !== mutation.entityKey) {
+        throw new Error("The conflict response did not match the editor owner and page.");
       }
     }
+
+    const applied = await db.markAuthorizedClaimConflict(mutation, latest ? cloneLocalValue(latest) : null,
+      result?.message, result?.remoteDeleted === true);
+    if (!applied) return false;
+    if (!await synchronizationPresentationIsCurrent(mutation)) return false;
 
     dispatchUserDataEvent("user-data-conflict", {
       userId: mutation.userId,
       entityType: mutation.entityType,
       entityKey: mutation.entityKey,
+      recovered: Boolean(mutation.recoverySourceMutationId || mutation.recoveryRecordGeneration),
       latestNote:
         mutation.entityType === ENTITY_QUILL_NOTE
           ? latest
@@ -4168,21 +4320,19 @@ window.UserData = (() => {
           ? latest
           : null,
       remoteDeleted:
-        mutation.entityType === ENTITY_STUDY_CATEGORY
+        mutation.entityType === ENTITY_STUDY_CATEGORY || mutation.entityType === ENTITY_STUDY
           ? result?.remoteDeleted === true
           : false
     });
+    return true;
   }
 
   async function applyQuillSyncSuccess(mutation, result) {
     const db = requireUserOfflineDB();
 
     if (mutation.operation === "delete") {
-      await db.deleteQuillNote(
-        mutation.userId,
-        mutation.entityKey
-      );
-      await db.deleteOutboxMutation(mutation.mutationId);
+      const reconciliation = await db.reconcileQuillAcknowledgment(mutation, null);
+      if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
       dispatchUserDataEvent("user-data-synced", {
         userId: mutation.userId,
@@ -4192,7 +4342,7 @@ window.UserData = (() => {
         version: null
       });
 
-      return;
+      return true;
     }
 
     const serverNote = result?.note || null;
@@ -4201,19 +4351,14 @@ window.UserData = (() => {
       mutation.payload || {}
     );
 
-    if (!mapped?.pageKey) {
+    if (String(serverNote?.user_id || "") !== mutation.userId ||
+        !mapped?.pageKey || mapped.pageKey !== String(mutation.entityKey)) {
       throw new Error(
         "The server did not return the synchronized My Notes record."
       );
     }
 
-    const current = await db.getQuillNote(
-      mutation.userId,
-      mutation.entityKey
-    );
-
-    await db.putQuillNote({
-      ...(current || {}),
+    const reconciliation = await db.reconcileQuillAcknowledgment(mutation, {
       userId: mutation.userId,
       deviceId: getDeviceId(),
       pageKey: mapped.pageKey,
@@ -4221,12 +4366,10 @@ window.UserData = (() => {
       bibleChapterID: mapped.bibleChapterID,
       pageUrl: mapped.pageUrl,
       bibleName:
-        current?.bibleName ||
         mutation.payload?.bibleName ||
         mapped.bibleName ||
         "",
       bookChapterLabel:
-        current?.bookChapterLabel ||
         mutation.payload?.bookChapterLabel ||
         mapped.bookChapterLabel ||
         "",
@@ -4240,15 +4383,17 @@ window.UserData = (() => {
       deleted: false
     });
 
-    await db.deleteOutboxMutation(mutation.mutationId);
+    if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
     dispatchUserDataEvent("user-data-synced", {
       userId: mutation.userId,
       entityType: ENTITY_QUILL_NOTE,
       entityKey: mapped.pageKey,
       version: mapped.serverVersion,
+      recovered: Boolean(mutation.recoverySourceMutationId || mutation.recoveryRecordGeneration),
       note: serverNote
     });
+    return true;
   }
 
   async function applyMiniEditorSyncSuccess(
@@ -4258,11 +4403,8 @@ window.UserData = (() => {
     const db = requireUserOfflineDB();
 
     if (mutation.operation === "delete") {
-      await db.deleteMiniEditorPage(
-        mutation.userId,
-        mutation.entityKey
-      );
-      await db.deleteOutboxMutation(mutation.mutationId);
+      const reconciliation = await db.reconcileMiniEditorAcknowledgment(mutation, null);
+      if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
       dispatchUserDataEvent("user-data-synced", {
         userId: mutation.userId,
@@ -4272,7 +4414,7 @@ window.UserData = (() => {
         version: null
       });
 
-      return;
+      return true;
     }
 
     const serverPage = result?.page || null;
@@ -4281,19 +4423,14 @@ window.UserData = (() => {
       mutation.payload || {}
     );
 
-    if (!mapped?.pageKey) {
+    if (String(serverPage?.user_id || "") !== mutation.userId ||
+        !mapped?.pageKey || mapped.pageKey !== String(mutation.entityKey)) {
       throw new Error(
         "The server did not return the synchronized mini-editor record."
       );
     }
 
-    const current = await db.getMiniEditorPage(
-      mutation.userId,
-      mutation.entityKey
-    );
-
-    await db.putMiniEditorPage({
-      ...(current || {}),
+    const reconciliation = await db.reconcileMiniEditorAcknowledgment(mutation, {
       userId: mutation.userId,
       deviceId: getDeviceId(),
       pageKey: mapped.pageKey,
@@ -4302,12 +4439,10 @@ window.UserData = (() => {
       pageUrl: mapped.pageUrl,
       bibleName:
         mapped.bibleName ||
-        current?.bibleName ||
         mutation.payload?.bibleName ||
         "",
       bookChapterLabel:
         mapped.bookChapterLabel ||
-        current?.bookChapterLabel ||
         mutation.payload?.bookChapterLabel ||
         "",
       miniEditorJson: mapped.miniEditorJson,
@@ -4322,15 +4457,17 @@ window.UserData = (() => {
       deleted: false
     });
 
-    await db.deleteOutboxMutation(mutation.mutationId);
+    if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
     dispatchUserDataEvent("user-data-synced", {
       userId: mutation.userId,
       entityType: ENTITY_MINI_EDITOR_PAGE,
       entityKey: mapped.pageKey,
       version: mapped.serverVersion,
+      recovered: Boolean(mutation.recoverySourceMutationId || mutation.recoveryRecordGeneration),
       page: serverPage
     });
+    return true;
   }
 
   async function updatePendingMutationBaseVersions(
@@ -4386,14 +4523,8 @@ window.UserData = (() => {
         );
       }
 
-      await db.deleteStudy(
-        mutation.userId,
-        mutation.entityKey
-      );
-
-      await db.deleteOutboxMutation(
-        mutation.mutationId
-      );
+      const reconciliation = await db.reconcileStudyAcknowledgment(mutation, null);
+      if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
       dispatchUserDataEvent(
         "user-data-synced",
@@ -4409,7 +4540,7 @@ window.UserData = (() => {
         }
       );
 
-      return;
+      return true;
     }
 
     const serverStudy =
@@ -4427,11 +4558,6 @@ window.UserData = (() => {
       );
     }
 
-    const current =
-      await db.getStudy(
-        mutation.userId,
-        mutation.entityKey
-      );
     const serverVersion =
       Number(serverStudy.version) ||
       Number(
@@ -4445,45 +4571,7 @@ window.UserData = (() => {
       );
     }
 
-    const hasNewerLocalWork =
-      Boolean(
-        current &&
-        Number(
-          current.localUpdatedAt || 0
-        ) >
-          Number(
-            mutation.updatedAt ||
-            mutation.createdAt ||
-            0
-          )
-      );
-
-    if (hasNewerLocalWork) {
-      await db.putStudy({
-        ...current,
-        baseStudy:
-          cloneLocalValue(
-            serverStudy
-          ),
-        baseVersion:
-          serverVersion,
-        serverVersion,
-        serverUpdatedAt:
-          serverStudy.updatedAt ||
-          null,
-        syncStatus: "pending",
-        conflictRemote: null
-      });
-
-      await updatePendingMutationBaseVersions(
-        mutation.userId,
-        ENTITY_STUDY,
-        mutation.entityKey,
-        serverVersion
-      );
-    } else {
-      await db.putStudy({
-        ...(current || {}),
+    const reconciliation = await db.reconcileStudyAcknowledgment(mutation, {
         userId: mutation.userId,
         deviceId: getDeviceId(),
         studyId:
@@ -4507,11 +4595,7 @@ window.UserData = (() => {
         conflictRemote: null,
         deleted: false
       });
-    }
-
-    await db.deleteOutboxMutation(
-      mutation.mutationId
-    );
+    if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
     dispatchUserDataEvent(
       "user-data-synced",
@@ -4524,6 +4608,7 @@ window.UserData = (() => {
         study: serverStudy
       }
     );
+    return true;
   }
 
 
@@ -4544,14 +4629,8 @@ window.UserData = (() => {
         );
       }
 
-      await db.deleteStudyCategory(
-        mutation.userId,
-        mutation.entityKey
-      );
-
-      await db.deleteOutboxMutation(
-        mutation.mutationId
-      );
+      const reconciliation = await db.reconcileStudyCategoryAcknowledgment(mutation, null);
+      if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
       dispatchUserDataEvent(
         "user-data-synced",
@@ -4572,14 +4651,14 @@ window.UserData = (() => {
         }
       );
 
-      return;
+      return true;
     }
 
     const serverCategory =
       result?.category || null;
 
     if (
-      !serverCategory?.id ||
+      String(serverCategory?.userId || "") !== mutation.userId || !serverCategory?.id ||
       String(serverCategory.id) !==
         String(mutation.entityKey)
     ) {
@@ -4587,12 +4666,6 @@ window.UserData = (() => {
         "The server did not return the synchronized Study Category."
       );
     }
-
-    const current =
-      await db.getStudyCategory(
-        mutation.userId,
-        mutation.entityKey
-      );
 
     const serverVersion =
       Number(serverCategory.version) ||
@@ -4604,46 +4677,7 @@ window.UserData = (() => {
       );
     }
 
-    const hasNewerLocalWork =
-      Boolean(
-        current &&
-        Number(
-          current.localUpdatedAt || 0
-        ) >
-          Number(
-            mutation.updatedAt ||
-            mutation.createdAt ||
-            0
-          )
-      );
-
-    if (hasNewerLocalWork) {
-      await db.putStudyCategory({
-        ...current,
-        baseCategory:
-          cloneLocalValue(
-            serverCategory
-          ),
-        baseVersion:
-          serverVersion,
-        serverVersion,
-        serverUpdatedAt:
-          serverCategory.updatedAt ||
-          null,
-        syncStatus: "pending",
-        conflictRemote: null,
-        conflictRemoteDeleted: false
-      });
-
-      await updatePendingMutationBaseVersions(
-        mutation.userId,
-        ENTITY_STUDY_CATEGORY,
-        mutation.entityKey,
-        serverVersion
-      );
-    } else {
-      await db.putStudyCategory({
-        ...(current || {}),
+    const reconciliation = await db.reconcileStudyCategoryAcknowledgment(mutation, {
         userId:
           mutation.userId,
         deviceId:
@@ -4671,11 +4705,7 @@ window.UserData = (() => {
         conflictRemoteDeleted: false,
         deleted: false
       });
-    }
-
-    await db.deleteOutboxMutation(
-      mutation.mutationId
-    );
+    if (!reconciliation.applied || !await synchronizationPresentationIsCurrent(mutation)) return false;
 
     dispatchUserDataEvent(
       "user-data-synced",
@@ -4692,9 +4722,19 @@ window.UserData = (() => {
           serverCategory
       }
     );
+    return true;
   }
 
   async function sendOutboxMutation(mutation) {
+    if (mutation.entityType === ENTITY_MY_NOTES_GROUP) {
+      const request = mutation.payload || {};
+      const params = new URLSearchParams({ mutationId: mutation.mutationId, deviceId: mutation.deviceId,
+        quillRecordId: request.quillRecordId, quillVersion: String(request.quillVersion),
+        miniEditorRecordId: request.miniEditorRecordId, miniEditorVersion: String(request.miniEditorVersion) });
+      const response = await studyOwnerFetch(mutation.userId,
+        `/api/my-notes/${encodeURIComponent(mutation.entityKey)}?${params}`, { method: "DELETE", credentials: "include", cache: "no-store" });
+      return { response, result: await readJsonSafely(response) };
+    }
     if (
       mutation.entityType !== ENTITY_QUILL_NOTE &&
       mutation.entityType !== ENTITY_MINI_EDITOR_PAGE &&
@@ -4714,7 +4754,7 @@ window.UserData = (() => {
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        deviceId: getDeviceId(),
+        deviceId: mutation.deviceId || getDeviceId(),
         mutations: [
           {
             mutationId: mutation.mutationId,
@@ -4797,6 +4837,7 @@ window.UserData = (() => {
 
   async function flushOutbox() {
     if (flushPromise) {
+      flushRequestedWhileRunning = true;
       return flushPromise;
     }
 
@@ -4835,6 +4876,24 @@ window.UserData = (() => {
         };
       }
 
+      const queued = await db.listOutbox(liveUserId, ["pending", "sending"]);
+      if (queued.length === 0) {
+        return { attempted: 0, synced: 0, conflicts: 0, pending: 0 };
+      }
+
+      if (!navigator.locks || typeof navigator.locks.request !== "function") {
+        return { attempted: 0, synced: 0, conflicts: 0, pending: queued.length, paused: "web-locks-unavailable" };
+      }
+
+      return navigator.locks.request(`user-data-sync:${liveUserId}`, { mode: "exclusive" }, async () => {
+      if (getLiveAuthenticatedUserId() !== liveUserId || !canTryServer() || await hasPendingRemoteLogout(liveUserId)) {
+        return { attempted: 0, synced: 0, conflicts: 0, pending: (await db.listOutbox(liveUserId, ["pending", "sending"])).length };
+      }
+      if ((await db.listOutbox(liveUserId, ["pending", "sending"])).length === 0) {
+        return { attempted: 0, synced: 0, conflicts: 0, pending: 0 };
+      }
+
+      const authorizationGeneration = await db.getAuthorizationGeneration();
       const serverUserConfirmed =
         await waitForServerAuthenticatedUser(liveUserId);
 
@@ -4852,8 +4911,12 @@ window.UserData = (() => {
         };
       }
 
-      await rememberVerifiedAuthenticatedUser(liveUserId);
-      await db.resetSendingMutations(liveUserId);
+      if (!await rememberVerifiedAuthenticatedUser(liveUserId, authorizationGeneration)) {
+        return { attempted: 0, synced: 0, conflicts: 0, pending: queued.length };
+      }
+      if (!await db.recoverAbandonedAuthorizedClaims(liveUserId, authorizationGeneration)) {
+        return { attempted: 0, synced: 0, conflicts: 0, pending: (await db.listOutbox(liveUserId, ["pending", "sending"])).length };
+      }
 
       const pending = await db.listOutbox(
         liveUserId,
@@ -4862,6 +4925,7 @@ window.UserData = (() => {
 
       let synced = 0;
       let conflicts = 0;
+      let deferredGroup = false;
 
       for (const originalMutation of pending) {
         if (!canTryServer()) {
@@ -4877,24 +4941,27 @@ window.UserData = (() => {
           }
         }
 
-        const mutation = {
-          ...originalMutation,
-          status: "sending",
-          attemptCount:
-            (Number(originalMutation.attemptCount) || 0) + 1,
-          updatedAt: now(),
-          lastError: ""
-        };
-
-        await db.putOutboxMutation(mutation);
+        const mutation = await db.claimAuthorizedMutation(originalMutation, authorizationGeneration, newUuid());
+        if (!mutation) {
+          if (originalMutation.entityType === ENTITY_MY_NOTES_GROUP) deferredGroup = true;
+          const context = await db.getTrustedOfflineAuthorization();
+          const current = await db.getOutboxMutation(originalMutation.mutationId);
+          const replacementQueued = !current && (await db.listOutbox(liveUserId, ["pending"]))
+            .some(item => !pending.some(snapshot => snapshot.mutationId === item.mutationId));
+          if (getLiveAuthenticatedUserId() === liveUserId && context?.userId === liveUserId &&
+              context.generation === authorizationGeneration && (replacementQueued ||
+                (current?.status === "pending" && JSON.stringify(current) !== JSON.stringify(originalMutation)))) {
+            flushRequestedWhileRunning = true;
+          }
+          continue;
+        }
 
         try {
           const { response, result } =
             await sendOutboxMutation(mutation);
 
           if (response.status === 409) {
-            await markConflict(mutation, result);
-            conflicts += 1;
+            if (await markConflict(mutation, result)) conflicts += 1;
             continue;
           }
 
@@ -4905,36 +4972,60 @@ window.UserData = (() => {
             );
           }
 
+          let fullySynchronized = true;
           if (mutation.entityType === ENTITY_QUILL_NOTE) {
-            await applyQuillSyncSuccess(
+            fullySynchronized = await applyQuillSyncSuccess(
               mutation,
               result
             );
           } else if (
             mutation.entityType === ENTITY_MINI_EDITOR_PAGE
           ) {
-            await applyMiniEditorSyncSuccess(
+            fullySynchronized = await applyMiniEditorSyncSuccess(
               mutation,
               result
             );
           } else if (
             mutation.entityType === ENTITY_STUDY
           ) {
-            await applyStudySyncSuccess(
+            fullySynchronized = await applyStudySyncSuccess(
               mutation,
               result
             );
           } else if (
             mutation.entityType === ENTITY_STUDY_CATEGORY
           ) {
-            await applyStudyCategorySyncSuccess(
+            fullySynchronized = await applyStudyCategorySyncSuccess(
               mutation,
               result
             );
+          } else if (mutation.entityType === ENTITY_MY_NOTES_GROUP) {
+            const returned = result?.result?.request, expected = mutation.payload || {};
+            if (!result?.ok || !returned || String(returned.pageKey) !== mutation.entityKey ||
+                String(returned.deviceId) !== mutation.deviceId ||
+                String(returned.quillId) !== String(expected.quillRecordId) ||
+                Number(returned.quillVersion) !== Number(expected.quillVersion) ||
+                String(returned.miniId) !== String(expected.miniEditorRecordId) ||
+                Number(returned.miniEditorVersion) !== Number(expected.miniEditorVersion)) {
+              throw new Error("The grouped deletion response did not match its original request.");
+            }
+            const reconciliation = await db.reconcileAuthorizedMyNotesGroupDeletion(mutation);
+            fullySynchronized = reconciliation.applied && await synchronizationPresentationIsCurrent(mutation);
+            if (fullySynchronized) {
+              dispatchUserDataEvent("user-data-synced", { userId: mutation.userId, entityType: ENTITY_MY_NOTES_GROUP,
+                entityKey: mutation.entityKey, deleted: true, notePreserved: reconciliation.notePreserved, pagePreserved: reconciliation.pagePreserved });
+            }
           }
 
-          synced += 1;
+          if (fullySynchronized) {
+            synced += 1;
+            if (deferredGroup && mutation.entityType !== ENTITY_MY_NOTES_GROUP) flushRequestedWhileRunning = true;
+          }
         } catch (error) {
+          db.reportStorageFailure?.(error);
+          if (["upgrade-pending", "upgrade-blocked", "incompatible", "unavailable", "write-failed"].includes(db.getAvailability?.().status)) {
+            throw error;
+          }
           await markMutationPending(mutation, error);
 
           if (!canTryServer()) {
@@ -4954,12 +5045,17 @@ window.UserData = (() => {
         conflicts,
         pending: remaining.length
       };
+      });
     })();
 
     try {
       return await flushPromise;
     } finally {
       flushPromise = null;
+      if (flushRequestedWhileRunning) {
+        flushRequestedWhileRunning = false;
+        scheduleFlush(0);
+      }
     }
   }
 
@@ -4970,6 +5066,11 @@ window.UserData = (() => {
 
     flushTimer = setTimeout(() => {
       flushTimer = null;
+
+      if (flushPromise) {
+        flushRequestedWhileRunning = true;
+        return;
+      }
 
       flushOutbox().catch((error) => {
         console.warn(
@@ -5022,6 +5123,7 @@ window.UserData = (() => {
     }, Math.max(0, Number(delayMs) || 0));
   }
 
+  if (!authorizationOnly) {
   window.addEventListener("online", () => {
     scheduleFlush(250);
     scheduleCatchUp(900);
@@ -5061,6 +5163,7 @@ window.UserData = (() => {
     },
     { once: true }
   );
+  }
 
 
   async function saveStudyDraft(input = {}) {
@@ -5070,6 +5173,7 @@ window.UserData = (() => {
     if (!userId) {
       throw new Error("A live authenticated user is required to save a Study Desk draft.");
     }
+    const authorizationGeneration = await db.getAuthorizationGeneration();
     await requireAuthorizedStudyOwner(userId);
 
     const draftKey = String(input.draftKey || "");
@@ -5077,7 +5181,7 @@ window.UserData = (() => {
       throw new Error("A Study Desk draftKey is required.");
     }
 
-    await rememberVerifiedAuthenticatedUser(userId);
+    if (!await rememberVerifiedAuthenticatedUser(userId, authorizationGeneration)) throw new Error("The Study owner authorization changed.");
 
     const existing = await db.getStudyDraft(userId, draftKey);
     if (existing?.purpose === "study-conflict-protected") {
@@ -5329,6 +5433,10 @@ window.UserData = (() => {
       );
     }
 
+    const authorizationGeneration = await db.getAuthorizationGeneration();
+    await requireAuthorizedStudyOwner(userId);
+    if (getLiveAuthenticatedUserId() !== userId || authorizationGeneration !== await db.getAuthorizationGeneration()) throw ownerContextChanged();
+
     const nextCursor =
       normalizeSyncCursor(nextSequence);
     const currentCursor =
@@ -5348,10 +5456,7 @@ window.UserData = (() => {
       );
     }
 
-    await db.setMeta(
-      getSyncCursorMetaKey(userId),
-      nextCursor
-    );
+    await db.setAuthorizedSyncCursor(userId, getSyncCursorMetaKey(userId), nextCursor, authorizationGeneration);
 
     return nextCursor;
   }
@@ -5480,7 +5585,7 @@ window.UserData = (() => {
       );
     }
 
-    const response = await (entityType === ENTITY_STUDY ? studyOwnerFetch.bind(null, ownerId) : fetch)(
+    const response = await studyOwnerFetch(ownerId,
       url,
       {
         method: "GET",
@@ -5513,12 +5618,14 @@ window.UserData = (() => {
     }
 
     if (entityType === ENTITY_QUILL_NOTE) {
+      if (body?.note && (String(body.note.user_id || "") !== ownerId || String(body.note.page_key || "") !== entityKey)) throw new Error("The synchronized notes do not match the requested owner and page.");
       return body?.note || null;
     }
 
     if (
       entityType === ENTITY_MINI_EDITOR_PAGE
     ) {
+      if (body?.page && (String(body.page.user_id || "") !== ownerId || String(body.page.page_key || "") !== entityKey)) throw new Error("The synchronized annotations do not match the requested owner and page.");
       return body?.page || null;
     }
 
@@ -5527,7 +5634,8 @@ window.UserData = (() => {
 
   async function applyRemoteSyncEntity(
     userId,
-    change
+    change,
+    authorizationGeneration
   ) {
     const db = requireUserOfflineDB();
     const entityType = String(
@@ -5546,6 +5654,7 @@ window.UserData = (() => {
     if (entityType === ENTITY_STUDY_CONFLICT_CASE) {
       try {
         const conflictCase = await fetchStudyConflictCase(userId, entityKey);
+        if (authorizationGeneration !== await db.getAuthorizationGeneration()) throw ownerContextChanged();
         dispatchUserDataEvent("user-data-study-conflict-case", {
           userId,
           caseId: entityKey,
@@ -5557,6 +5666,8 @@ window.UserData = (() => {
         if (error?.status !== 404) {
           throw error;
         }
+
+        if (authorizationGeneration !== await db.getAuthorizationGeneration()) throw ownerContextChanged();
 
         dispatchUserDataEvent("user-data-study-conflict-case", {
           userId,
@@ -5600,29 +5711,10 @@ window.UserData = (() => {
     }
 
     if (change?.operation === "delete") {
-      if (entityType === ENTITY_QUILL_NOTE) {
-        await db.deleteQuillNote(
-          userId,
-          entityKey
-        );
-      } else if (
-        entityType === ENTITY_MINI_EDITOR_PAGE
-      ) {
-        await db.deleteMiniEditorPage(
-          userId,
-          entityKey
-        );
-      } else if (entityType === ENTITY_STUDY) {
-        await db.deleteStudy(
-          userId,
-          entityKey
-        );
-      } else {
-        await db.deleteStudyCategory(
-          userId,
-          entityKey
-        );
-      }
+      const deletion = await db.applyAuthorizedRemoteEntity(userId, entityType, entityKey, null, authorizationGeneration);
+      if (deletion.unauthorized) throw ownerContextChanged();
+      if (!deletion.applied) return { applied: false, blocked: true, reason: "local_unsynced_work" };
+      if (!await synchronizationPresentationIsCurrent({ userId, authorizationGeneration })) throw ownerContextChanged();
 
       dispatchUserDataEvent(
         "user-data-remote-change",
@@ -5673,29 +5765,10 @@ window.UserData = (() => {
         };
       }
 
-      if (entityType === ENTITY_QUILL_NOTE) {
-        await db.deleteQuillNote(
-          userId,
-          entityKey
-        );
-      } else if (
-        entityType === ENTITY_MINI_EDITOR_PAGE
-      ) {
-        await db.deleteMiniEditorPage(
-          userId,
-          entityKey
-        );
-      } else if (entityType === ENTITY_STUDY) {
-        await db.deleteStudy(
-          userId,
-          entityKey
-        );
-      } else {
-        await db.deleteStudyCategory(
-          userId,
-          entityKey
-        );
-      }
+      const deletion = await db.applyAuthorizedRemoteEntity(userId, entityType, entityKey, null, authorizationGeneration);
+      if (deletion.unauthorized) throw ownerContextChanged();
+      if (!deletion.applied) return { applied: false, blocked: true, reason: "local_unsynced_work" };
+      if (!await synchronizationPresentationIsCurrent({ userId, authorizationGeneration })) throw ownerContextChanged();
 
       dispatchUserDataEvent(
         "user-data-remote-change",
@@ -5719,6 +5792,8 @@ window.UserData = (() => {
       };
     }
 
+    const proof = entityType === ENTITY_STUDY ? verifiedStudyResponses.get(serverEntity) : requireVerifiedRemoteResponse(serverEntity, userId);
+    if (!proof || proof.authorizationGeneration !== authorizationGeneration) throw ownerContextChanged();
     let cached;
 
     if (entityType === ENTITY_QUILL_NOTE) {
@@ -5734,6 +5809,7 @@ window.UserData = (() => {
           serverEntity,
           existing || { pageKey: entityKey }
         );
+      if (cached?.syncStatus !== "clean") return { applied: false, blocked: true, reason: "local_unsynced_work" };
     } else if (
       entityType === ENTITY_MINI_EDITOR_PAGE
     ) {
@@ -5749,12 +5825,14 @@ window.UserData = (() => {
           serverEntity,
           existing || { pageKey: entityKey }
         );
+      if (cached?.syncStatus !== "clean") return { applied: false, blocked: true, reason: "local_unsynced_work" };
     } else if (entityType === ENTITY_STUDY) {
       cached =
         await cacheStudyFromServer(
           userId,
           serverEntity
         );
+      if (cached?.syncStatus !== "clean") return { applied: false, blocked: true, reason: "local_unsynced_work" };
     } else {
       cached =
         await cacheStudyCategoryFromServer(
@@ -5868,6 +5946,11 @@ window.UserData = (() => {
       };
     }
 
+    const authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+    await requireAuthorizedStudyOwner(userId);
+    assertSyncOwner();
+    if (authorizationGeneration !== await requireUserOfflineDB().getAuthorizationGeneration()) throw ownerContextChanged();
+
     const serverUserConfirmed =
       await waitForServerAuthenticatedUser(
         userId
@@ -5971,7 +6054,8 @@ window.UserData = (() => {
         const result =
           await applyRemoteSyncEntity(
             userId,
-            change
+            change,
+            authorizationGeneration
           );
         assertSyncOwner();
 
@@ -6027,10 +6111,7 @@ window.UserData = (() => {
        * applied. If any apply fails, this page is replayed on the next attempt.
        */
       cursor =
-        await setSyncCursor(
-          nextCursor,
-          userId
-        );
+        await requireUserOfflineDB().setAuthorizedSyncCursor(userId, getSyncCursorMetaKey(userId), nextCursor, authorizationGeneration);
       assertSyncOwner();
 
       if (!page.hasMore) {
@@ -6074,10 +6155,6 @@ window.UserData = (() => {
       value &&
       value === PENDING_REMOTE_LOGOUT_META_KEY
     ) {
-      await db.setMeta(
-        LAST_VERIFIED_USER_META_KEY,
-        ""
-      );
       return "";
     }
 
@@ -6114,6 +6191,7 @@ window.UserData = (() => {
     ENTITY_STUDY,
     ENTITY_STUDY_CATEGORY,
     ENTITY_STUDY_CONFLICT_CASE,
+    ENTITY_MY_NOTES_GROUP,
     DEVICE_ID_STORAGE_KEY,
     LAST_VERIFIED_USER_META_KEY,
     getDeviceId,
@@ -6121,9 +6199,16 @@ window.UserData = (() => {
     studyOwnerFetch,
     assertServerStudyOwner,
     requireAuthorizedStudyOwner,
+    withEmergencyOwnerAuthorization,
+    noteEmergencyOwnerTransition,
     rememberVerifiedAuthenticatedUser,
+    establishAuthorizedOwner,
+    verifyServerIdentity,
+    getTrustedOfflineAuthorization: () => requireUserOfflineDB().getTrustedOfflineAuthorization(),
+    getAuthorizationGeneration: () => requireUserOfflineDB().getAuthorizationGeneration(),
     rememberCurrentAuthenticatedUser,
     markLogoutPending,
+    markVerifiedOfflineLogoutPending,
     getPendingRemoteLogoutUserId,
     hasPendingRemoteLogout,
     clearPendingRemoteLogout,
@@ -6138,6 +6223,7 @@ window.UserData = (() => {
     refreshStudyCacheFromServer,
     getCachedStudy,
     listCachedStudies,
+    listStudyRecoveryConditions,
     cacheStudyCategoryFromServer,
     cacheStudyCategoriesFromServer,
     refreshStudyCategoryCacheFromServer,
@@ -6145,13 +6231,22 @@ window.UserData = (() => {
     listCachedStudyCategories,
     queueStudyCategoryCreateForSync,
     queueStudyCategoryUpdateForSync,
+    reviewRecoveredStudyCategory,
+    applyReviewedStudyCategory,
     queueStudyCategoryDeleteForSync,
     resolveStudyCategoryConflictUseSyncedVersion,
     resolveStudyCategoryConflictKeepThisDevice,
     resolveStudyCategoryDeleteConflictKeepDelete,
     queueQuillNoteForSync,
+    queueMyNotesGroupDeletion,
+    reviewRecoveredQuillNote,
+    reviewGroupedDeletionEdit,
+    applyReviewedGroupedDeletionEdit,
+    applyReviewedQuillNote,
     queueQuillDeleteForSync,
     queueMiniEditorPageForSync,
+    reviewRecoveredMiniEditor,
+    applyReviewedMiniEditor,
     queueMiniEditorDeleteForSync,
     queueStudyCreateForSync,
     queueStudyUpdateForSync,

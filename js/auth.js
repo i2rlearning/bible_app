@@ -50,8 +50,34 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   let currentAuthState = AUTH_STATE.CHECKING;
+  let presentedAuthorizedOwner = "";
+  let establishedLogoutOwner = "";
   let lastKnownClerkUser = null;
+  let lastKnownClerkUserGeneration = null;
+  let authTransitionSequence = 0;
   let serverAuthProbePromise = null;
+  let myNotesOwner = "";
+  let myNotesGeneration = 0;
+  let allMyNotes = [];
+
+  function invalidateMyNotes() {
+    myNotesGeneration += 1;
+    myNotesOwner = "";
+    allMyNotes = [];
+    toggleModal(myNotesModal, false);
+    document.getElementById("myNotesTableBody")?.replaceChildren();
+    const status = document.getElementById("myNotesStatus");
+    if (status) status.textContent = "";
+    const search = document.getElementById("myNotesSearch");
+    if (search) search.value = "";
+  }
+
+  function myNotesContextIsCurrent(owner, generation) {
+    return Boolean(owner && owner === myNotesOwner && generation === myNotesGeneration &&
+      currentAuthState === AUTH_STATE.SIGNED_IN_ONLINE &&
+      String(window.UserData?.getLiveAuthenticatedUserId?.() || "") === owner &&
+      myNotesModal?.classList.contains("is-open"));
+  }
 
   function authConnectionIsOnline() {
     const state = window.AppShell?.getState?.() || {};
@@ -157,6 +183,14 @@ document.addEventListener("DOMContentLoaded", () => {
     clerkUser = null,
     { dispatch = true } = {}
   ) {
+    const nextOwner = state === AUTH_STATE.SIGNED_IN_ONLINE ? String(clerkUser?.id || "") : "";
+    if (state === AUTH_STATE.SIGNED_IN_ONLINE || state === AUTH_STATE.SIGNED_IN_OFFLINE) {
+      presentedAuthorizedOwner = String(clerkUser?.id || "");
+    } else if ([AUTH_STATE.SIGNED_OUT_ONLINE, AUTH_STATE.SIGNED_OUT_OFFLINE, AUTH_STATE.LOGOUT_PENDING].includes(state)) {
+      presentedAuthorizedOwner = "";
+    }
+    if (!nextOwner || (myNotesOwner && myNotesOwner !== nextOwner)) invalidateMyNotes();
+    if (nextOwner) myNotesOwner = nextOwner;
     currentAuthState = state;
 
     document.documentElement.dataset.authState =
@@ -343,6 +377,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     serverAuthProbePromise = (async () => {
       try {
+        const authorizationGeneration = await window.UserData.getAuthorizationGeneration();
         const statusResponse = await fetch(
           "/api/auth-status",
           {
@@ -369,25 +404,8 @@ document.addEventListener("DOMContentLoaded", () => {
           };
         }
 
-        const meResponse = await fetch(
-          "/api/me",
-          {
-            method: "GET",
-            credentials: "include",
-            cache: "no-store"
-          }
-        );
-
-        if (!meResponse.ok) {
-          return {
-            resolved: false,
-            user: null
-          };
-        }
-
-        const me = await meResponse.json();
-        const userId =
-          String(me?.user?.id || "");
+        const proof = await window.UserData.verifyServerIdentity();
+        const userId = String(proof?.owner || "");
 
         if (!userId) {
           return {
@@ -398,7 +416,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
         return {
           resolved: true,
-          user: { id: userId }
+          user: { id: userId },
+          authorizationGeneration,
+          proof
         };
       } catch (error) {
         console.warn(
@@ -423,13 +443,16 @@ document.addEventListener("DOMContentLoaded", () => {
   async function refreshAuthState(
     clerkUser = lastKnownClerkUser
   ) {
-    if (clerkUser) {
-      lastKnownClerkUser = clerkUser;
-    }
+    const transition = authTransitionSequence;
+    const refreshGeneration = await window.UserData.getAuthorizationGeneration();
+    if (transition !== authTransitionSequence) return;
+    if (clerkUser === lastKnownClerkUser && lastKnownClerkUserGeneration !== refreshGeneration) clerkUser = null;
 
     const pendingLogoutUserId =
       await window.UserData
         ?.getPendingRemoteLogoutUserId?.();
+
+    if (await window.UserData.getAuthorizationGeneration() !== refreshGeneration || transition !== authTransitionSequence) return;
 
     if (pendingLogoutUserId) {
       renderAuthState(
@@ -445,6 +468,46 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (clerkUser) {
+      if (!authConnectionIsOnline()) {
+        const trusted = await window.UserData.getTrustedOfflineAuthorization();
+        if (!trusted || trusted.userId !== String(clerkUser.id || "") || trusted.generation !== refreshGeneration ||
+            transition !== authTransitionSequence || await window.UserData.getAuthorizationGeneration() !== refreshGeneration) {
+          renderAuthState(AUTH_STATE.CHECKING, null);
+          return;
+        }
+        lastKnownClerkUser = clerkUser;
+        lastKnownClerkUserGeneration = refreshGeneration;
+        renderAuthState(AUTH_STATE.SIGNED_IN_OFFLINE, clerkUser);
+        return;
+      }
+      if (currentAuthState !== AUTH_STATE.SIGNED_IN_ONLINE ||
+          String(lastKnownClerkUser?.id || "") !== String(clerkUser.id || "") ||
+          lastKnownClerkUserGeneration !== refreshGeneration) {
+        renderAuthState(AUTH_STATE.CHECKING, null);
+        const proof = await window.UserData.verifyServerIdentity(String(clerkUser.id || ""));
+        if (!proof || proof.owner !== String(clerkUser.id || "") || proof.generation !== refreshGeneration ||
+            transition !== authTransitionSequence) return;
+        const established = await window.UserData.establishAuthorizedOwner(proof.owner, refreshGeneration, proof);
+        if (!established || transition !== authTransitionSequence) {
+          if (!established && transition === authTransitionSequence) {
+            const context = await window.UserOfflineDB?.getAuthorizationContext?.(proof.owner);
+            if (transition === authTransitionSequence && context?.activeOwner && context.activeOwner !== proof.owner) {
+              establishedLogoutOwner = context.activeOwner;
+              setLogoutControl({ visible: true, enabled: true, title: "Log out before signing in with another account" });
+            }
+          }
+          return;
+        }
+        const remembered = await window.UserData.rememberVerifiedAuthenticatedUser(proof.owner, established.generation);
+        if (!remembered || transition !== authTransitionSequence ||
+            await window.UserData.getAuthorizationGeneration() !== established.generation) return;
+        lastKnownClerkUser = clerkUser;
+        lastKnownClerkUserGeneration = established.generation;
+        renderAuthState(resolveAuthState(clerkUser), clerkUser);
+        return;
+      }
+      lastKnownClerkUser = clerkUser;
+      lastKnownClerkUserGeneration = refreshGeneration;
       renderAuthState(
         resolveAuthState(clerkUser),
         clerkUser
@@ -480,21 +543,40 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (serverAuth.user) {
-        lastKnownClerkUser =
-          serverAuth.user;
-
+        if (presentedAuthorizedOwner && String(serverAuth.user.id || "") !== presentedAuthorizedOwner) {
+          window.dispatchEvent(new CustomEvent("auth-owner-transition-start"));
+          renderAuthState(AUTH_STATE.CHECKING, null);
+        }
         try {
-          await window.UserData
+          if (serverAuth.authorizationGeneration !== refreshGeneration || transition !== authTransitionSequence ||
+              await window.UserData.getAuthorizationGeneration() !== refreshGeneration) return;
+          const established = await window.UserData.establishAuthorizedOwner(serverAuth.user.id, refreshGeneration, serverAuth.proof);
+          if (!established || transition !== authTransitionSequence) {
+            if (!established && transition === authTransitionSequence) {
+              const context = await window.UserOfflineDB?.getAuthorizationContext?.(serverAuth.user.id);
+              if (transition === authTransitionSequence && context?.activeOwner && context.activeOwner !== String(serverAuth.user.id || "")) {
+                establishedLogoutOwner = context.activeOwner;
+                setLogoutControl({ visible: true, enabled: true, title: "Log out before signing in with another account" });
+              }
+            }
+            return;
+          }
+          const remembered = await window.UserData
             ?.rememberVerifiedAuthenticatedUser?.(
-              serverAuth.user.id
+              serverAuth.user.id, established.generation
             );
+          if (!remembered || await window.UserData.getAuthorizationGeneration() !== established.generation ||
+              transition !== authTransitionSequence) return;
+          lastKnownClerkUserGeneration = established.generation;
         } catch (error) {
           console.warn(
             "Could not record server-verified user identity locally:",
             error
           );
+          return;
         }
 
+        lastKnownClerkUser = serverAuth.user;
         renderAuthState(
           AUTH_STATE.SIGNED_IN_ONLINE,
           serverAuth.user
@@ -502,7 +584,9 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      if (await window.UserData.getAuthorizationGeneration() !== refreshGeneration || transition !== authTransitionSequence) return;
       lastKnownClerkUser = null;
+      lastKnownClerkUserGeneration = null;
 
       renderAuthState(
         AUTH_STATE.SIGNED_OUT_ONLINE,
@@ -513,6 +597,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const trustedOfflineProfile =
       await getTrustedOfflineProfile();
+
+    if (await window.UserData.getAuthorizationGeneration() !== refreshGeneration || transition !== authTransitionSequence) return;
 
     if (trustedOfflineProfile) {
       renderAuthState(
@@ -590,34 +676,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     try {
-      const pendingLogoutUserId =
-        await window.UserData
-          .getPendingRemoteLogoutUserId?.();
-
-      if (pendingLogoutUserId) {
-        return null;
-      }
-
-      const userId =
-        await window.UserData
-          .getLastVerifiedUserId?.();
-
-      if (!userId) {
-        return null;
-      }
-
-      const profile =
-        await window.UserData
-          .getStoredProfile?.(userId);
-
-      if (
-        !profile?.lastVerifiedAt ||
-        profile.pendingRemoteLogout === true
-      ) {
-        return null;
-      }
-
-      return profile;
+      const trusted = await window.UserData.getTrustedOfflineAuthorization();
+      return trusted?.profile || null;
     } catch (error) {
       console.warn(
         "Could not resolve trusted offline user:",
@@ -649,6 +709,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!pendingUserId) {
       return false;
     }
+    const pendingProfile = await window.UserData.getStoredProfile(pendingUserId);
+    const logoutGeneration = pendingProfile?.authorizationGeneration ?? 0;
 
     renderAuthState(
       AUTH_STATE.LOGOUT_PENDING,
@@ -674,12 +736,14 @@ document.addEventListener("DOMContentLoaded", () => {
         await clerkObj.signOut();
       }
 
-      await window.UserData
+      const cleared = await window.UserData
         ?.clearPendingRemoteLogout?.(
-          pendingUserId
+          pendingUserId, logoutGeneration
         );
+      if (!cleared) return true;
 
       lastKnownClerkUser = null;
+      lastKnownClerkUserGeneration = null;
 
       renderAuthState(
         resolveAuthState(null),
@@ -704,12 +768,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.applyClerkAuthState =
     async function (clerkUser) {
-      lastKnownClerkUser =
-        clerkUser || null;
+      authTransitionSequence += 1;
+      const transition = authTransitionSequence;
+      const candidateOwner = String(clerkUser?.id || "");
+      if (candidateOwner && presentedAuthorizedOwner && candidateOwner !== presentedAuthorizedOwner) {
+        window.dispatchEvent(new CustomEvent("auth-owner-transition-start"));
+        renderAuthState(AUTH_STATE.CHECKING, null);
+      }
+      window.UserData?.noteEmergencyOwnerTransition?.(String(clerkUser?.id || ""));
+      if (!clerkUser?.id || (myNotesOwner && String(clerkUser.id) !== myNotesOwner)) invalidateMyNotes();
+      if (!clerkUser) { lastKnownClerkUser = null; lastKnownClerkUserGeneration = null; }
 
-      await refreshAuthState(
-        clerkUser || null
-      );
+      try {
+        await refreshAuthState(clerkUser || null);
+      } catch (error) {
+        invalidateMyNotes();
+        throw error;
+      }
     };
 
   function refreshAuthStateForConnectivity() {
@@ -850,7 +925,6 @@ async function openSignup() {
   // ==========================================
   // NOTES MANAGEMENT & RENDERING LOGIC
   // ==========================================
-  let allMyNotes = [];
   let reloadPageAfterMyNotesClose = false;
 
   function getCurrentBiblePageKeyForMyNotes() {
@@ -875,10 +949,16 @@ async function openSignup() {
   }
 
   function closeMyNotesModalAndRefreshIfNeeded() {
-    toggleModal(myNotesModal, false);
+    invalidateMyNotes();
+    const live = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
+    if (currentAuthState === AUTH_STATE.SIGNED_IN_ONLINE && live) myNotesOwner = live;
 
     if (reloadPageAfterMyNotesClose) {
       reloadPageAfterMyNotesClose = false;
+      if (window.UserOfflineDB?.hasEmergencySnapshots?.()) {
+        window.alert("The page was not reloaded because unsaved recovery content is held only in this window. Save or export it before leaving. The current page may need to be refreshed afterward.");
+        return;
+      }
       window.location.reload();
     }
   }
@@ -977,6 +1057,10 @@ async function openSignup() {
     }
   
   function renderMyNotes(notes) {
+    if (!myNotesContextIsCurrent(myNotesOwner, myNotesGeneration)) {
+      invalidateMyNotes();
+      return;
+    }
     const tableBody = document.getElementById("myNotesTableBody");
     const status = document.getElementById("myNotesStatus");
 
@@ -1012,45 +1096,32 @@ async function openSignup() {
   async function deleteNote(id) {
     if (!id) return;
 
+    const owner = myNotesOwner, generation = myNotesGeneration;
+    if (!myNotesContextIsCurrent(owner, generation)) { invalidateMyNotes(); return; }
+
     if (!confirm("Are you sure you want to delete this? This action cannot be undone.")) {
       return;
     }
 
     try {
       const note = allMyNotes.find((item) => String(item.pageKey) === String(id));
-      const params = new URLSearchParams();
-
-      if (Number.isInteger(Number(note?.quillVersion)) && Number(note.quillVersion) >= 1) {
-        params.set("quillVersion", String(Number(note.quillVersion)));
+      if (!note) throw new Error("Reload the saved notes before deleting them.");
+      if ((getCurrentBiblePageKeyForMyNotes() === id && typeof window.canDeleteCurrentMyNotesGroup !== "function") ||
+          (typeof window.canDeleteCurrentMyNotesGroup === "function" && !window.canDeleteCurrentMyNotesGroup(owner, id))) {
+        throw new Error("Save or preserve the current editor changes before deleting these notes.");
       }
-
-      if (Number.isInteger(Number(note?.miniEditorVersion)) && Number(note.miniEditorVersion) >= 1) {
-        params.set("miniEditorVersion", String(Number(note.miniEditorVersion)));
-      }
-
-      const query = params.toString();
-      const response = await fetch(
-        `/api/my-notes/${encodeURIComponent(id)}${query ? `?${query}` : ""}`,
-        {
-          method: "DELETE",
-          credentials: "include"
-        }
-      );
-
-      const result = await response.json();
-
-      if (response.ok) {
-        const currentPageKey = getCurrentBiblePageKeyForMyNotes();
-
-        if (currentPageKey && currentPageKey === id) {
-          reloadPageAfterMyNotesClose = true;
-        }
-
+      const queued = await window.UserData.queueMyNotesGroupDeletion(owner, note);
+      await window.UserData.flushOutbox();
+      await window.UserData.requireAuthorizedStudyOwner(owner);
+      if (!myNotesContextIsCurrent(owner, generation)) return;
+      const remaining = await window.UserOfflineDB.getOutboxMutation(queued.mutationId);
+      if (!myNotesContextIsCurrent(owner, generation)) return;
+      if (!remaining) {
         await loadMyNotes();
-      } else if (response.status === 409) {
+      } else if (remaining.status === "conflict") {
         if (window.AppConflictDialog?.show) {
           window.AppConflictDialog.show({
-            key: `my-notes-delete:${id}:${result?.latestQuillNote?.version || result?.latestMiniEditorPage?.version || "newer"}`,
+            key: `my-notes-delete:${id}:${queued.mutationId}`,
             title: "Newer My Notes version available",
             message: "This note changed on another device before it could be deleted.",
             detail: "The delete was blocked so the newer saved version was not lost.",
@@ -1066,14 +1137,18 @@ async function openSignup() {
           await loadMyNotes();
         }
       } else {
-        alert("Error: " + (result.message || "Could not delete note."));
+        alert("Deletion is waiting to synchronize. The saved notes have not been confirmed deleted.");
       }
     } catch (error) {
-      alert("Delete failed: " + error.message);
+      if (myNotesContextIsCurrent(owner, generation)) {
+        invalidateMyNotes();
+        alert("Delete failed: " + error.message);
+      }
     }
   }
 
   async function loadMyNotes() {
+    const owner = myNotesOwner, generation = ++myNotesGeneration;
     const status = document.getElementById("myNotesStatus");
     const tableBody = document.getElementById("myNotesTableBody");
 
@@ -1086,9 +1161,13 @@ async function openSignup() {
     }
 
     try {
-      const result = await getJson("/api/my-notes");
+      if (!myNotesContextIsCurrent(owner, generation)) throw new Error("The notes owner could not be verified.");
+      const response = await window.UserData.studyOwnerFetch(owner, "/api/my-notes", { method: "GET", credentials: "include", cache: "no-store" });
+      const result = await response.json();
+      await window.UserData.requireAuthorizedStudyOwner(owner);
+      if (!myNotesContextIsCurrent(owner, generation)) return;
 
-      if (!result.ok) {
+      if (!response.ok || !result.ok) {
         throw new Error(result.message || "Failed to load my notes");
       }
 
@@ -1104,8 +1183,8 @@ async function openSignup() {
         };
       }
     } catch (error) {
-      if (status) {
-        status.textContent = error.message || "Failed to load my notes.";
+      if (myNotesContextIsCurrent(owner, generation) && status) {
+        invalidateMyNotes();
       }
     }
   }
@@ -1173,6 +1252,12 @@ async function openSignup() {
         return;
       }
 
+      if (currentAuthState !== AUTH_STATE.SIGNED_IN_ONLINE || !myNotesOwner ||
+          String(window.UserData?.getLiveAuthenticatedUserId?.() || "") !== myNotesOwner) {
+        invalidateMyNotes();
+        return;
+      }
+
       if (typeof closeNav === "function") {
         closeNav();
       }
@@ -1217,26 +1302,31 @@ async function openSignup() {
       event.stopPropagation();
 
       const clerkObj = getClerkObject();
-      const userId = String(
-        clerkObj?.user?.id || ""
+      authTransitionSequence += 1;
+      let userId = String(
+        establishedLogoutOwner || presentedAuthorizedOwner || clerkObj?.user?.id || ""
       );
 
+      window.dispatchEvent(new CustomEvent("auth-owner-transition-start"));
+      renderAuthState(AUTH_STATE.CHECKING, null);
+
+      let logoutRecorded = false;
       try {
-        if (
-          userId &&
-          window.UserData?.markLogoutPending
-        ) {
-          await window.UserData.markLogoutPending(
-            userId
-          );
+        let logoutGeneration;
+        logoutButton.disabled = true;
+        const pendingProfile = userId
+          ? await window.UserData.markLogoutPending(userId)
+          : await window.UserData.markVerifiedOfflineLogoutPending();
+        if (!pendingProfile?.userId || !Number.isSafeInteger(pendingProfile.authorizationGeneration)) {
+          throw new Error("Logout could not be recorded on this device.");
         }
-
+        userId = pendingProfile.userId;
+        logoutGeneration = pendingProfile.authorizationGeneration;
+        logoutRecorded = true;
+        establishedLogoutOwner = "";
         lastKnownClerkUser = null;
-
-        renderAuthState(
-          AUTH_STATE.LOGOUT_PENDING,
-          null
-        );
+        lastKnownClerkUserGeneration = null;
+        renderAuthState(AUTH_STATE.LOGOUT_PENDING, null);
 
         if (!authConnectionIsOnline()) {
           return;
@@ -1249,27 +1339,29 @@ async function openSignup() {
           await clerkObj.signOut();
         }
 
-        await window.UserData
+        const cleared = await window.UserData
           ?.clearPendingRemoteLogout?.(
-            userId
+            userId, logoutGeneration
           );
+        if (!cleared) return;
 
         renderAuthState(
           resolveAuthState(null),
           null
         );
 
-        window.location.reload();
       } catch (error) {
         console.warn(
           "Logout could not be completed remotely:",
           error
         );
 
-        renderAuthState(
-          AUTH_STATE.LOGOUT_PENDING,
-          null
-        );
+        if (logoutRecorded) {
+          renderAuthState(AUTH_STATE.LOGOUT_PENDING, null);
+        } else {
+          renderAuthState(AUTH_STATE.CHECKING, null);
+          window.alert("Logout could not be confirmed. Keep this window open and try again when local storage is available.");
+        }
       }
     });
   }

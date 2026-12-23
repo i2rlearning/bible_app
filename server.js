@@ -140,7 +140,7 @@ app.use(clerkMiddleware({
 // Optional for older clients; updated Study clients bind requests to the
 // authenticated owner before any route handler performs database work.
 app.use((req, res, next) => {
-  if (!/^\/api\/(?:studies(?:\/|$)|study-(?:categories|tags|conflict-cases)(?:\/|$)|sync\/(?:mutations|changes)(?:\/|$))/.test(req.path)) return next();
+  if (!/^\/api\/(?:studies(?:\/|$)|study-(?:categories|tags|conflict-cases)(?:\/|$)|my-notes(?:\/|$)|quill-notes(?:\/|$)|mini-editor-page(?:\/|$)|sync\/(?:mutations|changes)(?:\/|$))/.test(req.path)) return next();
   const asserted = req.get("X-Study-Expected-Owner");
   const authenticated = String(req.auth?.userId || "");
   if (authenticated) res.set("X-Study-Authenticated-Owner", authenticated);
@@ -580,7 +580,7 @@ async function processQuillSyncMutation(userId, deviceId, mutation) {
     if (claim.rows.length === 0) {
       const previous = await client.query(
         `
-        SELECT result_version, result_json
+        SELECT entity_type, result_version, result_json
         FROM sync_mutations
         WHERE user_id = $1 AND mutation_id = $2
         LIMIT 1
@@ -588,6 +588,10 @@ async function processQuillSyncMutation(userId, deviceId, mutation) {
         [userId, mutationId]
       );
 
+      if (previous.rows[0]?.entity_type === "my_notes_group") {
+        await client.query("ROLLBACK");
+        return { mutationId, status: "error", code: "SYNC_MUTATION_ID_MISMATCH", message: "This mutation identity belongs to another operation." };
+      }
       await client.query("COMMIT");
 
       return {
@@ -889,7 +893,7 @@ async function processMiniEditorSyncMutation(userId, deviceId, mutation) {
     if (claim.rows.length === 0) {
       const previous = await client.query(
         `
-        SELECT result_version, result_json
+        SELECT entity_type, result_version, result_json
         FROM sync_mutations
         WHERE user_id = $1 AND mutation_id = $2
         LIMIT 1
@@ -897,6 +901,10 @@ async function processMiniEditorSyncMutation(userId, deviceId, mutation) {
         [userId, mutationId]
       );
 
+      if (previous.rows[0]?.entity_type === "my_notes_group") {
+        await client.query("ROLLBACK");
+        return { mutationId, status: "error", code: "SYNC_MUTATION_ID_MISMATCH", message: "This mutation identity belongs to another operation." };
+      }
       await client.query("COMMIT");
       return {
         mutationId,
@@ -1248,7 +1256,7 @@ async function processStudySyncMutation(userId, deviceId, mutation) {
     if (claim.rows.length === 0) {
       const previous = await client.query(
         `
-        SELECT result_version, result_json
+        SELECT entity_type, result_version, result_json
         FROM sync_mutations
         WHERE user_id = $1
           AND mutation_id = $2
@@ -1257,6 +1265,10 @@ async function processStudySyncMutation(userId, deviceId, mutation) {
         [userId, mutationId]
       );
 
+      if (previous.rows[0]?.entity_type === "my_notes_group") {
+        await client.query("ROLLBACK");
+        return { mutationId, status: "error", code: "SYNC_MUTATION_ID_MISMATCH", message: "This mutation identity belongs to another operation." };
+      }
       await client.query("COMMIT");
 
       const previousResult = previous.rows[0]?.result_json || null;
@@ -1789,6 +1801,7 @@ async function processStudyCategorySyncMutation(
         await client.query(
           `
           SELECT
+            entity_type,
             result_version,
             result_json
           FROM sync_mutations
@@ -1802,6 +1815,10 @@ async function processStudyCategorySyncMutation(
           ]
         );
 
+      if (previous.rows[0]?.entity_type === "my_notes_group") {
+        await client.query("ROLLBACK");
+        return { mutationId, status: "error", code: "SYNC_MUTATION_ID_MISMATCH", message: "This mutation identity belongs to another operation." };
+      }
       await client.query("COMMIT");
 
       return {
@@ -3526,6 +3543,8 @@ app.get("/api/my-notes", requireAuth(), async (req, res) => {
         COALESCE(m.has_drawings, FALSE) AS has_drawings,
         COALESCE(m.has_text_formats, FALSE) AS has_text_formats,
         COALESCE(q.quill_plain_text, '') AS preview,
+        q.id::text AS quill_record_id,
+        m.id::text AS mini_editor_record_id,
         q.version AS quill_version,
         m.version AS mini_editor_version,
         GREATEST(
@@ -3558,6 +3577,8 @@ app.get("/api/my-notes", requireAuth(), async (req, res) => {
       hasDrawings: !!row.has_drawings,
       hasTextFormats: !!row.has_text_formats,
       preview: row.preview || "",
+      quillRecordId: row.quill_record_id || null,
+      miniEditorRecordId: row.mini_editor_record_id || null,
       quillVersion: row.quill_version === null ? null : Number(row.quill_version) || 1,
       miniEditorVersion: row.mini_editor_version === null ? null : Number(row.mini_editor_version) || 1,
       updatedAt: row.updated_at
@@ -3573,81 +3594,69 @@ app.get("/api/my-notes", requireAuth(), async (req, res) => {
 app.delete("/api/my-notes/:pageKey", requireAuth(), async (req, res) => {
   const { pageKey } = req.params;
   const userId = req.auth.userId;
-  const quillVersion = normalizeOptionalExpectedVersion(req.query.quillVersion);
-  const miniEditorVersion = normalizeOptionalExpectedVersion(req.query.miniEditorVersion);
+  const mutationId = String(req.query.mutationId || "").toLowerCase();
+  const deviceId = String(req.query.deviceId || "").toLowerCase();
+  const quillId = String(req.query.quillRecordId || "");
+  const miniId = String(req.query.miniEditorRecordId || "");
+  const quillVersion = normalizeOptionalExpectedVersionAllowZero(req.query.quillVersion);
+  const miniEditorVersion = normalizeOptionalExpectedVersionAllowZero(req.query.miniEditorVersion);
+  if (!isUuid(mutationId) || !isUuid(deviceId)) {
+    return res.status(428).json({ ok: false, code: "MY_NOTES_UPGRADE_REQUIRED", message: "Update the application before deleting saved notes." });
+  }
+  if (!/^(0|[1-9][0-9]*)$/.test(quillId) || !/^(0|[1-9][0-9]*)$/.test(miniId) ||
+      quillVersion === null || miniEditorVersion === null || Number.isNaN(quillVersion) || Number.isNaN(miniEditorVersion) ||
+      (quillId === "0") !== (quillVersion === 0) || (miniId === "0") !== (miniEditorVersion === 0)) {
+    return res.status(400).json({ ok: false, code: "MY_NOTES_IDENTITY_INVALID", message: "Reload the saved notes before deleting them." });
+  }
   const client = await acquireRouteClient(res);
   if (!client) return;
 
   try {
-    if (Number.isNaN(quillVersion) || Number.isNaN(miniEditorVersion)) {
-      return res.status(400).json({
-        ok: false,
-        code: "MY_NOTES_VERSION_INVALID",
-        message: "Version values must be positive integers"
-      });
-    }
-
     await client.query("BEGIN");
-
-    const quillResult = await client.query(
-      `
-      DELETE FROM saved_quill_notes
-      WHERE user_id = $1
-        AND page_key = $2
-        AND ($3::integer IS NULL OR version = $3)
-      RETURNING id
-      `,
-      [userId, pageKey, quillVersion]
+    const requestDetails = { pageKey, deviceId, quillId, quillVersion, miniId, miniEditorVersion };
+    const claim = await client.query(
+      `INSERT INTO sync_mutations (user_id, mutation_id, device_id, entity_type, entity_key, operation, result_json)
+       VALUES ($1, $2, $3, 'my_notes_group', $4, 'delete', NULL)
+       ON CONFLICT (user_id, mutation_id) DO NOTHING RETURNING mutation_id`,
+      [userId, mutationId, deviceId, pageKey]
     );
-
-    const miniResult = await client.query(
-      `
-      DELETE FROM saved_mini_editor_pages
-      WHERE user_id = $1
-        AND page_key = $2
-        AND ($3::integer IS NULL OR version = $3)
-      RETURNING id
-      `,
-      [userId, pageKey, miniEditorVersion]
-    );
-
-    if (
-      (quillVersion !== null && !quillResult.rows.length) ||
-      (miniEditorVersion !== null && !miniResult.rows.length)
-    ) {
-      const latest = await client.query(
-        `
-        SELECT
-          q.version AS quill_version,
-          m.version AS mini_editor_version
-        FROM (SELECT $2::text AS page_key) requested
-        LEFT JOIN saved_quill_notes q
-          ON q.user_id = $1 AND q.page_key = requested.page_key
-        LEFT JOIN saved_mini_editor_pages m
-          ON m.user_id = $1 AND m.page_key = requested.page_key
-        `,
-        [userId, pageKey]
+    if (!claim.rows.length) {
+      const previous = await client.query(
+        `SELECT device_id::text, entity_type, entity_key, operation, result_json FROM sync_mutations WHERE user_id = $1 AND mutation_id = $2`,
+        [userId, mutationId]
       );
-
-      await client.query("ROLLBACK");
-
-      return res.status(409).json({
-        ok: false,
-        code: "MY_NOTES_VERSION_CONFLICT",
-        message: "This note changed before it could be deleted.",
-        latestVersions: latest.rows[0] || {
-          quill_version: null,
-          mini_editor_version: null
-        }
-      });
+      const row = previous.rows[0], old = row?.result_json?.request;
+      if (row?.entity_type !== 'my_notes_group' || row?.operation !== 'delete' || row?.entity_key !== pageKey ||
+          row?.device_id !== deviceId || !old || Object.keys(requestDetails).some(key => old[key] !== requestDetails[key])) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ ok: false, code: "MY_NOTES_MUTATION_MISMATCH", message: "The deletion identity was already used for a different request." });
+      }
+      await client.query("COMMIT");
+      if (row.result_json?._syncStatus === "conflict") {
+        return res.status(409).json({ ok: false, duplicate: true, code: "MY_NOTES_VERSION_CONFLICT", message: "This note changed before it could be deleted." });
+      }
+      return res.json({ ok: true, duplicate: true, result: row.result_json });
     }
-
+    const quillCurrent = await client.query(`SELECT id::text, version FROM saved_quill_notes WHERE user_id = $1 AND page_key = $2 FOR UPDATE`, [userId, pageKey]);
+    const miniCurrent = await client.query(`SELECT id::text, version FROM saved_mini_editor_pages WHERE user_id = $1 AND page_key = $2 FOR UPDATE`, [userId, pageKey]);
+    const q = quillCurrent.rows[0], m = miniCurrent.rows[0];
+    if (String(q?.id || "0") !== quillId || Number(q?.version || 0) !== quillVersion ||
+        String(m?.id || "0") !== miniId || Number(m?.version || 0) !== miniEditorVersion) {
+      await client.query(`UPDATE sync_mutations SET result_json = $3 WHERE user_id = $1 AND mutation_id = $2`,
+        [userId, mutationId, { request: requestDetails, _syncStatus: "conflict" }]);
+      await client.query("COMMIT");
+      return res.status(409).json({ ok: false, code: "MY_NOTES_VERSION_CONFLICT", message: "This note changed before it could be deleted." });
+    }
+    if (q) await client.query(`DELETE FROM saved_quill_notes WHERE user_id = $1 AND page_key = $2 AND id::text = $3 AND version = $4`, [userId, pageKey, quillId, quillVersion]);
+    if (m) await client.query(`DELETE FROM saved_mini_editor_pages WHERE user_id = $1 AND page_key = $2 AND id::text = $3 AND version = $4`, [userId, pageKey, miniId, miniEditorVersion]);
+    for (const entityType of [q && "quill_note", m && "mini_editor_page"].filter(Boolean)) {
+      await client.query(`INSERT INTO sync_change_log (user_id, entity_type, entity_key, operation, resulting_version, source_device_id, source_mutation_id, changed_at)
+        VALUES ($1, $2, $3, 'delete', NULL, $4, $5, NOW())`, [userId, entityType, pageKey, deviceId, mutationId]);
+    }
+    const result = { request: requestDetails, deletedQuill: Boolean(q), deletedMiniEditor: Boolean(m) };
+    await client.query(`UPDATE sync_mutations SET result_json = $3 WHERE user_id = $1 AND mutation_id = $2`, [userId, mutationId, result]);
     await client.query("COMMIT");
-
-    res.json({
-      ok: true,
-      message: "Note deleted successfully from all tables"
-    });
+    return res.json({ ok: true, duplicate: false, result });
   } catch (error) {
     await client?.rollbackAfterError();
     console.error("Delete full note error:");

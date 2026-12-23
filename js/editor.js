@@ -69,7 +69,7 @@ const quill = new Quill("#editor", {
           const range = this.quill.getSelection(true);
 
           if (range) {
-            this.quill.insertText(range.index, dateStamp);
+            this.quill.insertText(range.index, dateStamp, "user");
             this.quill.setSelection(range.index + dateStamp.length);
           }
         },
@@ -85,7 +85,7 @@ const quill = new Quill("#editor", {
           const range = this.quill.getSelection(true);
 
           if (range) {
-            this.quill.insertText(range.index, timeStamp);
+            this.quill.insertText(range.index, timeStamp, "user");
             this.quill.setSelection(range.index + timeStamp.length);
           }
         }
@@ -93,6 +93,12 @@ const quill = new Quill("#editor", {
     }
   }
 });
+
+quill.disable();
+for (const selector of [".ql-toolbar", "#bible-mini-toolbar", "#bible-drawing-area"]) {
+  const element = document.querySelector(selector);
+  if (element) element.inert = true;
+}
 
 // ----------------------------------------------------
 // Paste Guard: Block Large Image Pastes & Clear Event
@@ -155,6 +161,99 @@ function getEditorSaveStatusElement() {
 }
 
 let editorSaveStatusClearTimer = null;
+let quillLocalEditGeneration = 0;
+let miniLocalEditGeneration = 0;
+let quillEditorFence = "";
+let miniEditorFence = "";
+let quillEditorAuthorizationGeneration = null;
+let miniEditorAuthorizationGeneration = null;
+let quillEmergencyDirty = false;
+let miniEmergencyDirty = false;
+let editorStorageAtRisk = false;
+const verseEmergencyPending = new Map();
+const privateEditorVisibility = new Map();
+
+async function editorLoadContextIsCurrent(context) {
+  const current = () => editorToolsUnlocked && editorAuthenticatedUserId === context.owner &&
+    getCurrentBiblePageIdentity()?.pageKey === context.pageKey &&
+    (context.surface === "quill" ? quillLocalEditGeneration : miniLocalEditGeneration) === context.editGeneration;
+  if (!current() || !window.UserData?.requireAuthorizedStudyOwner || !window.UserOfflineDB) return false;
+  try {
+    await window.UserData.requireAuthorizedStudyOwner(context.owner);
+    return current() && context.authorizationGeneration === await window.UserOfflineDB.getAuthorizationGeneration() && current();
+  } catch (_error) { return false; }
+}
+
+async function getEditorFenceForLoad(context, pageKey) {
+  const verified = await window.UserOfflineDB.getAuthorizedMyNotesEditorContext(context.owner, pageKey);
+  if (verified.authorizationGeneration !== context.authorizationGeneration || !await editorLoadContextIsCurrent(context)) {
+    throw new Error("The editor owner or page changed while loading.");
+  }
+  return verified.fence;
+}
+
+function setPrivateEditorHidden(hidden) {
+  for (const element of document.querySelectorAll('#editor, .ql-toolbar, #bible-drawing-area, #bible-mini-toolbar, .app-conflict-dialog')) {
+    if (hidden) {
+      if (!privateEditorVisibility.has(element)) privateEditorVisibility.set(element, element.style.visibility);
+      element.style.visibility = 'hidden';
+    } else if (privateEditorVisibility.has(element)) {
+      element.style.visibility = privateEditorVisibility.get(element);
+      privateEditorVisibility.delete(element);
+    }
+  }
+}
+
+function preserveVerseEmergencyBeforeClear(force = false) {
+  const owner = String(editorAuthenticatedUserId || "");
+  if (!quillEmergencyDirty && !miniEmergencyDirty) return true;
+  if ((!force && !editorStorageAtRisk) || !owner) return false;
+  try {
+  const snapshots = [
+    quillEmergencyDirty ? { editor: "my-notes", context: quillNotesStoragePageKey,
+      sequence: quillLocalEditGeneration, data: { delta: quill.getContents(), text: quill.getText() } } : null,
+    miniEmergencyDirty ? { editor: "mini-editor", context: miniEditorStoragePageKey,
+      sequence: miniLocalEditGeneration, data: getMiniEditorState() } : null
+  ].filter(Boolean);
+  for (const item of snapshots) {
+    if (!item.context || !item.data) return false;
+    const key = JSON.stringify([owner, item.editor, item.context]);
+    if (window.UserOfflineDB.preserveEmergencySnapshot({ owner, ...item })) verseEmergencyPending.set(key, { owner, editor: item.editor, context: item.context, sequence: item.sequence });
+    if (!(Number(verseEmergencyPending.get(key)?.sequence) >= item.sequence)) return false;
+  }
+  return true;
+  } catch (error) { console.error("Could not retain editor work in memory:", error?.name || "Error"); return false; }
+}
+
+function showVerseEmergencyRestore(owner) {
+  const status = getEditorSaveStatusElement();
+  if (!status?.parentElement) return;
+  for (const item of verseEmergencyPending.values()) {
+    if (item.owner !== owner) continue;
+    const currentContext = item.editor === "my-notes" ? quillNotesStoragePageKey : miniEditorStoragePageKey;
+    if (item.context !== currentContext) continue;
+    const id = item.editor === "my-notes" ? "quill-emergency-restore" : "mini-emergency-restore";
+    let button = document.getElementById(id);
+    if (!button) { button = document.createElement("button"); button.id = id; button.type = "button"; status.parentElement.appendChild(button); }
+    button.textContent = item.editor === "my-notes" ? "Restore unsaved notes from this window" : "Restore unsaved annotations from this window";
+    button.onclick = async () => {
+      if (editorAuthenticatedUserId !== owner || (item.editor === "my-notes" ? quillEmergencyDirty : miniEmergencyDirty)) {
+        setEditorSaveStatus("Finish or preserve current edits before restoring earlier work."); return;
+      }
+      try {
+        await window.UserOfflineDB.accessEmergencySnapshot(owner, item.editor, item.context,
+          () => editorAuthenticatedUserId === owner && editorToolsUnlocked && item.context === (item.editor === "my-notes" ? quillNotesStoragePageKey : miniEditorStoragePageKey) && !(item.editor === "my-notes" ? quillEmergencyDirty : miniEmergencyDirty),
+          (saved) => {
+            if (!saved) return;
+            if (item.editor === "my-notes") { quill.setContents(saved.data.delta, "silent"); quillEmergencyDirty = true; }
+            else { applyMiniEditorState(saved.data); miniEmergencyDirty = true; }
+            verseEmergencyPending.delete(JSON.stringify([owner, item.editor, item.context])); button.remove();
+            setEditorSaveStatus("Restored in this window only. Save or export your changes.");
+          });
+      } catch (error) { if (editorAuthenticatedUserId === owner && editorToolsUnlocked) setEditorSaveStatus(error.message || "The original owner must be verified before recovery."); }
+    };
+  }
+}
 
 function syncEditorSaveStatusVisibility(status) {
   const hasMessage = Boolean(status?.textContent?.trim());
@@ -260,29 +359,17 @@ async function parseResponseSafely(response) {
 // ----------------------------------------------------
 let editorPageIsLeaving = false;
 
-window.addEventListener("beforeunload", () => {
-  editorPageIsLeaving = true;
+window.addEventListener("beforeunload", (event) => {
+  if (quillEmergencyDirty || miniEmergencyDirty || verseEmergencyPending.size) {
+    event.preventDefault(); event.returnValue = "";
+  }
 });
 
 window.addEventListener("pagehide", () => {
   editorPageIsLeaving = true;
 });
 
-document.addEventListener(
-  "click",
-  (event) => {
-    const clickedElement = event.target;
-
-    if (!clickedElement || typeof clickedElement.closest !== "function") return;
-
-    const link = clickedElement.closest("a");
-
-    if (link && link.href) {
-      editorPageIsLeaving = true;
-    }
-  },
-  true
-);
+window.addEventListener("pageshow", () => { editorPageIsLeaving = false; });
 
 // ----------------------------------------------------
 // Tooltips and UI
@@ -327,66 +414,30 @@ toolbar?.container?.querySelector('button.ql-script[value="super"]')?.setAttribu
 // ----------------------------------------------------
 let editorToolsUnlocked = false;
 let editorAuthenticatedUserId = "";
+let quillEditorReady = false;
+let miniEditorReady = false;
 
-async function checkEditorAuth() {
-  try {
-    const response = await fetch("/api/me", {
-      method: "GET",
-      credentials: "include"
-    });
-
-    const result = await response.json();
-
-    if (response.ok && result.ok && result.user) {
-      editorAuthenticatedUserId = String(result.user.id || "");
-
-      try {
-        if (
-          window.UserData?.rememberVerifiedAuthenticatedUser
-        ) {
-          const rememberedProfile =
-            await window.UserData.rememberVerifiedAuthenticatedUser(
-              editorAuthenticatedUserId
-            );
-
-          if (!rememberedProfile) {
-            editorAuthenticatedUserId = "";
-            clearPrivateEditorStateForLogout();
-            return;
-          }
-        }
-      } catch (error) {
-        console.warn(
-          "Could not record verified user identity locally:",
-          error
-        );
-      }
-
-      unlockEditorTools();
-
-      if (typeof loadQuillNotes === "function") {
-        loadQuillNotes();
-      }
-
-      if (typeof loadMiniEditorPage === "function") {
-        waitForBibleTextContent().then((ready) => {
-          if (ready) {
-            loadMiniEditorPage();
-          }
-        });
-      }
-    } else {
-      editorAuthenticatedUserId = "";
-      lockEditorTools();
-    }
-  } catch (error) {
-    editorAuthenticatedUserId = "";
-    lockEditorTools();
+function updateEditorReadiness() {
+  const shellReady = window.AppShell?.isReady() === true;
+  const notesReady = shellReady && editorToolsUnlocked && quillEditorReady;
+  const annotationsReady = shellReady && editorToolsUnlocked && miniEditorReady;
+  quill.enable(notesReady);
+  const toolbar = document.querySelector(".ql-toolbar");
+  if (toolbar) toolbar.inert = !notesReady;
+  const miniToolbar = document.getElementById("bible-mini-toolbar");
+  if (miniToolbar) miniToolbar.inert = !annotationsReady;
+  const drawingArea = document.getElementById("bible-drawing-area");
+  if (drawingArea) drawingArea.inert = !annotationsReady;
+  if (notesReady && annotationsReady && /^Loading (notes|annotations)\.\.\.$/.test(getEditorSaveStatusElement()?.textContent || "")) {
+    setEditorSaveStatus("");
   }
 }
 
+window.addEventListener("app-shell-readiness-changed", updateEditorReadiness);
+
 function lockEditorTools() {
   editorToolsUnlocked = false;
+  updateEditorReadiness();
 
   document.body.classList.add("editor-locked-state");
 
@@ -429,18 +480,34 @@ function lockEditorTools() {
 }
 
 function clearPrivateEditorStateForLogout() {
+  setPrivateEditorHidden(true);
+  const preserved = preserveVerseEmergencyBeforeClear(true);
+  lockEditorTools();
+  if (!preserved) return false;
+  window.AppConflictDialog?.close?.();
+  for (const node of document.querySelectorAll('.app-conflict-dialog #app-conflict-dialog-message, .app-conflict-dialog .app-conflict-dialog-detail')) node.textContent = '';
+  document.getElementById('quill-group-retained-recovery')?.remove();
+  document.getElementById('mini-group-retained-recovery')?.remove();
+  if (verseEmergencyPending.has(JSON.stringify([editorAuthenticatedUserId, "my-notes", quillNotesStoragePageKey]))) quillEmergencyDirty = false;
+  if (verseEmergencyPending.has(JSON.stringify([editorAuthenticatedUserId, "mini-editor", miniEditorStoragePageKey]))) miniEmergencyDirty = false;
   clearTimeout(quillSaveTimer);
   clearTimeout(miniEditorSaveTimer);
 
   quillNotesLoaded = false;
+  quillEditorReady = false;
   quillConflictActive = false;
   quillNotesVersion = 0;
   quillNotesStoragePageKey = "";
+  quillEditorFence = "";
+  quillEditorAuthorizationGeneration = null;
 
   miniEditorLoaded = false;
+  miniEditorReady = false;
   miniEditorConflictActive = false;
   miniEditorVersion = 0;
   miniEditorStoragePageKey = "";
+  miniEditorFence = "";
+  miniEditorAuthorizationGeneration = null;
 
   editorAuthenticatedUserId = "";
 
@@ -448,7 +515,7 @@ function clearPrivateEditorStateForLogout() {
     quill.setText("", "silent");
   }
 
-  clearSavedMiniEditorStateForRenderedChapter();
+  clearSavedMiniEditorStateForRenderedChapter({ privacyCleanup: true });
 
   miniEditorUndoStack = [];
   miniEditorRedoStack = [];
@@ -457,10 +524,12 @@ function clearPrivateEditorStateForLogout() {
   miniEditorHistoryApplying = false;
 
   lockEditorTools();
+  return true;
 }
 
 function unlockEditorTools() {
   editorToolsUnlocked = true;
+  setPrivateEditorHidden(false);
   document.body.classList.remove("editor-locked-state");
 
   if (typeof quill !== "undefined") {
@@ -489,8 +558,13 @@ function unlockEditorTools() {
     message.remove();
   }
 
-  setEditorSaveStatus("");
+  if (!quillEmergencyDirty && !miniEmergencyDirty && !verseEmergencyPending.size) {
+    setEditorSaveStatus("");
+  } else if (!getEditorSaveStatusElement()?.textContent?.trim()) {
+    setEditorSaveStatus("Unsaved editor changes remain in this window.");
+  }
   updateMiniEditorHistoryControls();
+  updateEditorReadiness();
   }
   
 // ----------------------------------------------------
@@ -646,6 +720,8 @@ async function queueCurrentQuillStateLocally(
       pageUrl: window.location.pathname + window.location.search,
       bibleName: getCurrentBibleName(),
       bookChapterLabel: getCurrentBookChapterLabel(),
+      editorFence: quillEditorFence,
+      authorizationGeneration: quillEditorAuthorizationGeneration,
       quillDelta,
       plainText,
       serverVersion: Number.isInteger(quillNotesVersion)
@@ -671,6 +747,8 @@ async function queueCurrentQuillDeleteLocally(pageIdentity) {
       pageUrl: window.location.pathname + window.location.search,
       bibleName: getCurrentBibleName(),
       bookChapterLabel: getCurrentBookChapterLabel(),
+      editorFence: quillEditorFence,
+      authorizationGeneration: quillEditorAuthorizationGeneration,
       serverVersion: Number.isInteger(quillNotesVersion)
         ? quillNotesVersion
         : 0
@@ -679,20 +757,30 @@ async function queueCurrentQuillDeleteLocally(pageIdentity) {
 }
 
 async function loadQuillNotesFromLocalCache(
-  pageIdentity
+  pageIdentity, context = null
 ) {
   if (typeof quill === "undefined") {
     return;
   }
 
-  quill.setText("", "silent");
+  context = context || { owner: String(editorAuthenticatedUserId || ""), pageKey: pageIdentity.pageKey,
+    surface: "quill", editGeneration: quillLocalEditGeneration,
+    authorizationGeneration: await window.UserOfflineDB.getAuthorizationGeneration() };
+  if (!await editorLoadContextIsCurrent(context)) return;
 
   const cached =
     await window.UserData
       ?.getCachedQuillNote?.(
-        editorAuthenticatedUserId,
+        context.owner,
         pageIdentity
       );
+
+  if (!await editorLoadContextIsCurrent(context)) return;
+  const verifiedFence = await getEditorFenceForLoad(context, cached?.pageKey || pageIdentity.pageKey);
+  if (!await editorLoadContextIsCurrent(context)) return;
+  quillEditorFence = verifiedFence;
+  quillEditorAuthorizationGeneration = context.authorizationGeneration;
+  quill.setText("", "silent");
 
   if (
     cached &&
@@ -713,15 +801,103 @@ async function loadQuillNotesFromLocalCache(
     pageIdentity.pageKey;
 
   quillNotesLoaded = true;
+  quillEditorReady = true;
+  updateEditorReadiness();
+  updateQuillRecoveryControl(cached);
+  void updateGroupedDeletionRecoveryControl(context, "quill_note");
+}
+
+async function updateGroupedDeletionRecoveryControl(context, entityType) {
+  const status = getEditorSaveStatusElement();
+  if (!status?.parentElement || !window.UserOfflineDB?.listAuthorizedGroupedDeletionEdits) return;
+  const id = entityType === "quill_note" ? "quill-group-retained-recovery" : "mini-group-retained-recovery";
+  let button = document.getElementById(id);
+  try {
+    if (!await editorLoadContextIsCurrent(context)) return;
+    const entries = await window.UserOfflineDB.listAuthorizedGroupedDeletionEdits(context.owner, entityType, context.pageKey, context.authorizationGeneration);
+    if (!await editorLoadContextIsCurrent(context)) return;
+    if (!entries.length) { button?.remove(); return; }
+    if (!button) { button = document.createElement("button"); button.id = id; button.type = "button"; status.parentElement.appendChild(button); }
+    button.textContent = `Review saved ${entityType === "quill_note" ? "notes" : "annotations"} (${entries.length})`;
+    let selectedIndex = 0;
+    button.onclick = async () => {
+      try {
+        if (!await editorLoadContextIsCurrent(context)) return;
+        const review = await window.UserData.reviewGroupedDeletionEdit(context.owner, entityType, context.pageKey, entries[selectedIndex].mutationId);
+        if (!await editorLoadContextIsCurrent(context)) return;
+        const text = entityType === "quill_note" ? String(review.source.payload?.plainText || "") : JSON.stringify(review.source.payload?.miniEditorJson || {});
+        if (!window.AppConflictDialog?.show) throw new Error("The review dialog is unavailable; the edit remains saved on this device.");
+        window.AppConflictDialog.show({ title: "Review saved edit", message: `Saved on this device:\n${text}\n\n${review.server === null ? "The server record was deleted." : "Newer server content exists and will not be overwritten."}`,
+          detail: review.server === null ? "Recreate this selected edit, or decide later. Other retained edits stay on this device." : "The retained edit remains on this device. Review the current server content before making changes.",
+          primaryLabel: review.server === null ? "Recreate saved edit" : "Close review", secondaryLabel: "Decide later",
+          onSecondary: () => { selectedIndex = (selectedIndex + 1) % entries.length; },
+          onPrimary: async () => {
+            if (!await editorLoadContextIsCurrent(context) || review.server !== null) return;
+            try { await window.UserData.applyReviewedGroupedDeletionEdit(context.owner, review);
+              if (await editorLoadContextIsCurrent(context)) setEditorSaveStatus("Saved on this device; waiting to synchronize");
+            } catch (error) { if (await editorLoadContextIsCurrent(context)) setEditorSaveStatus(error.message || "The edit remains saved on this device."); }
+          } });
+      } catch (error) { if (await editorLoadContextIsCurrent(context)) setEditorSaveStatus(error.message || "The edit remains saved on this device."); }
+    };
+  } catch (error) { if (await editorLoadContextIsCurrent(context)) setEditorSaveStatus("Saved edits could not be checked. Local work remains on this device."); }
+}
+
+function updateQuillRecoveryControl(record) {
+  const status = getEditorSaveStatusElement();
+  if (!status?.parentElement) return;
+  let button = document.getElementById("quill-retained-recovery");
+  if (!record?.recoveryRequired) { button?.remove(); return; }
+  if (!button) {
+    button = document.createElement("button"); button.id = "quill-retained-recovery";
+    button.type = "button"; button.textContent = "Review saved edit"; status.parentElement.appendChild(button);
+  }
+  setEditorSaveStatus("Saved on this device only; recovery required before synchronization");
+  const owner = editorAuthenticatedUserId, pageKey = record.pageKey;
+  button.onclick = async () => {
+    const stillCurrent = () => editorAuthenticatedUserId === owner && quillNotesStoragePageKey === pageKey;
+    try {
+      const review = await window.UserData.reviewRecoveredQuillNote(owner, pageKey);
+      if (!stillCurrent()) return;
+      window.AppConflictDialog?.show({ title: "Review saved notes",
+        message: `Saved on this device: ${String(review.localText || "")}\n\n${review.serverNote ? `Current server notes: ${String(review.serverNote.quill_plain_text || "")}` : "The server notes were deleted."}`,
+        detail: review.serverNote ? "Apply the saved edit to the current server notes, or keep it on this device for later. Further server changes require another review." : "Recreate this saved edit, or keep it on this device for later. A new server record will not be overwritten.",
+        primaryLabel: review.serverNote ? "Apply saved edit" : "Recreate saved edit", secondaryLabel: "Decide later",
+        onPrimary: async () => {
+          if (!stillCurrent()) return;
+          try {
+            await window.UserData.applyReviewedQuillNote(owner, review);
+            if (!stillCurrent()) return;
+            if (review.serverNote) button.remove(); setEditorSaveStatus("Saved on this device; waiting to synchronize");
+          } catch (error) { if (stillCurrent()) setEditorSaveStatus(error.message || "Recovery failed; notes remain saved on this device."); }
+        }
+      });
+    } catch (error) { if (stillCurrent()) setEditorSaveStatus(error.message || "Notes remain saved on this device."); }
+  };
 }
 
 async function loadQuillNotes() {
   if (typeof quill === "undefined") return;
 
+  if (quillEmergencyDirty) {
+    preserveVerseEmergencyBeforeClear(true);
+    setEditorSaveStatus("Unsaved notes remain in this window. Save them before loading other content.");
+    return;
+  }
+  quillEditorReady = false;
+  updateEditorReadiness();
+  setEditorSaveStatus("Loading notes...");
+
+  if (editorStorageAtRisk && quillEmergencyDirty && !confirm("Your notes may not be saved on this device. Leave them open to export a recovery snapshot? Choose Cancel to stay.")) return;
+
   const pageIdentity =
     getCurrentBiblePageIdentity();
 
   if (!pageIdentity) return;
+  const loadContext = { owner: String(editorAuthenticatedUserId || ""), pageKey: pageIdentity.pageKey,
+    surface: "quill", editGeneration: quillLocalEditGeneration,
+    authorizationGeneration: await window.UserOfflineDB.getAuthorizationGeneration() };
+  if (!await editorLoadContextIsCurrent(loadContext)) return;
+  updateQuillRecoveryControl(null);
 
   quillNotesLoaded = false;
   quillConflictActive = false;
@@ -737,7 +913,7 @@ async function loadQuillNotes() {
 
   if (editorShouldQueueLocally()) {
     await loadQuillNotesFromLocalCache(
-      pageIdentity
+      pageIdentity, loadContext
     );
     return;
   }
@@ -749,12 +925,17 @@ async function loadQuillNotes() {
         pageIdentity
       );
 
+  if (cachedQuillNote && cachedQuillNote.deleted !== true && cachedQuillNote.quillDelta) {
+    await loadQuillNotesFromLocalCache(pageIdentity, loadContext);
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+  }
+
   if (
     cachedQuillNote?.syncStatus === "pending" ||
     cachedQuillNote?.syncStatus === "conflict"
   ) {
     await loadQuillNotesFromLocalCache(
-      pageIdentity
+      pageIdentity, loadContext
     );
 
     if (
@@ -776,7 +957,8 @@ async function loadQuillNotes() {
           pageIdentity.bibleChapterID
       });
 
-    const response = await fetch(
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+    const response = await window.UserData.studyOwnerFetch(loadContext.owner,
       `/api/quill-notes?${loadParams.toString()}`,
       {
         method: "GET",
@@ -785,8 +967,16 @@ async function loadQuillNotes() {
       }
     );
 
-    const result =
-      await parseResponseSafely(response);
+    const result = await response.json();
+
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+    if (result.note && (String(result.note.user_id || "") !== loadContext.owner ||
+        (String(result.note.page_key || "") !== String(pageIdentity.pageKey) &&
+          !(pageIdentity.bibleVersionID && pageIdentity.bibleChapterID &&
+            String(result.note.bible_version_id || "") === String(pageIdentity.bibleVersionID) &&
+            String(result.note.bible_chapter_id || "") === String(pageIdentity.bibleChapterID))))) {
+      throw new Error("The notes response does not match this owner and page.");
+    }
 
     if (!response.ok) {
       throw new Error(
@@ -794,6 +984,11 @@ async function loadQuillNotes() {
         `Failed to load Quill notes. Status: ${response.status}`
       );
     }
+
+    const verifiedFence = await getEditorFenceForLoad(loadContext, result.note?.page_key || pageIdentity.pageKey);
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+    quillEditorFence = verifiedFence;
+    quillEditorAuthorizationGeneration = loadContext.authorizationGeneration;
 
     quillNotesVersion =
       result.note?.version
@@ -821,15 +1016,19 @@ async function loadQuillNotes() {
       );
     }
 
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
     quillNotesLoaded = true;
+    quillEditorReady = true;
+    updateEditorReadiness();
   } catch (error) {
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
     console.warn(
       "Using local My Notes because the server could not be reached:",
       error
     );
 
     await loadQuillNotesFromLocalCache(
-      pageIdentity
+      pageIdentity, loadContext
     );
   }
 }
@@ -871,6 +1070,8 @@ async function saveQuillNotes() {
   const pageIdentity = getCurrentBiblePageIdentity();
 
   if (!pageIdentity) return;
+  const localEditGeneration = quillLocalEditGeneration;
+  const saveOwner = editorAuthenticatedUserId;
 
   try {
     const quillDelta = quill.getContents();
@@ -953,17 +1154,26 @@ async function saveQuillNotes() {
       return;
     }
 
-    await queueCurrentQuillStateLocally(
+    const localSave = await queueCurrentQuillStateLocally(
       pageIdentity,
       quillDelta,
       plainText
     );
+    if (localSave?.staleEditorContext) {
+      preserveVerseEmergencyBeforeClear(true);
+      setEditorSaveStatus("This edit was retained on this device for review because its editor context changed; it has not synchronized.");
+      return;
+    }
+    if (localEditGeneration === quillLocalEditGeneration) quillEmergencyDirty = false;
+    if (localSave?.recoveryRequired) updateQuillRecoveryControl(localSave.note);
 
     if (queueOnly) {
       console.log(
         "Quill notes saved locally for later sync"
       );
-      setEditorSaveStatus("Saved on this device");
+      setEditorSaveStatus(localSave?.recoveryRequired
+        ? "Saved on this device only; recovery required before synchronization"
+        : "Saved on this device");
       return;
     }
 
@@ -1006,7 +1216,9 @@ async function saveQuillNotes() {
       console.log(
         "Quill notes remain queued for synchronization"
       );
-      setEditorSaveStatus("Saved on this device");
+      setEditorSaveStatus(cachedAfterSave?.recoveryRequired
+        ? "Saved on this device only; recovery required before synchronization"
+        : "Saved on this device");
       return;
     }
 
@@ -1028,6 +1240,14 @@ async function saveQuillNotes() {
     console.log("Quill notes saved");
     setEditorSaveStatus("Saved");
   } catch (error) {
+    if (["OWNER_AUTHORIZATION_CHANGED", "STUDY_OWNER_CONTEXT_CHANGED", "STUDY_OWNER_VERIFICATION_TIMEOUT"].includes(error?.code)) {
+      if (editorAuthenticatedUserId === saveOwner) {
+        preserveVerseEmergencyBeforeClear(true);
+        setEditorSaveStatus("Authorization changed. Unsaved notes remain in this window and are not confirmed saved.");
+      }
+      return;
+    }
+    window.UserOfflineDB?.reportStorageFailure?.(error);
     if (
       editorPageIsLeaving ||
       document.visibilityState === "hidden"
@@ -1063,10 +1283,20 @@ async function saveQuillNotes() {
   }
 }
 
-function scheduleQuillNotesSave() {
+function scheduleQuillNotesSave(source) {
   if (!editorToolsUnlocked) return;
-  if (!quillNotesLoaded) return;
+  if (!quillNotesLoaded) {
+    if (source !== "user") return;
+    quillLocalEditGeneration += 1;
+    quillEmergencyDirty = true;
+    preserveVerseEmergencyBeforeClear(true);
+    setEditorSaveStatus("Notes are not saved and remain only in this window. Keep it open; copying plain text may lose formatting.");
+    return;
+  }
   if (quillConflictActive) return;
+
+  quillLocalEditGeneration += 1; quillEmergencyDirty = true;
+  if (editorStorageAtRisk) window.dispatchEvent(new CustomEvent("user-offline-db-availability", { detail: window.UserOfflineDB?.getAvailability?.() || { status: "unavailable" } }));
 
   setEditorSaveStatus("Saving...");
 
@@ -1078,8 +1308,8 @@ function scheduleQuillNotesSave() {
 }
 
 if (typeof quill !== "undefined") {
-  quill.on("text-change", function () {
-    scheduleQuillNotesSave();
+  quill.on("text-change", function (_delta, _previous, source) {
+    scheduleQuillNotesSave(source);
   });
 }
 
@@ -1184,7 +1414,20 @@ let miniEditorPristineBibleTextHtml = "";
 let miniEditorPristinePageKey = "";
 let miniEditorConflictActive = false;
 let miniEditorApplyingState = false;
+let miniEditorApplyGeneration = 0;
+let pendingMiniReadiness = null;
 let miniEditorObserver = null;
+
+async function finishMiniEditorReadiness(context) {
+  if (!await editorLoadContextIsCurrent(context)) return;
+  if (miniEditorApplyingState) {
+    pendingMiniReadiness = context;
+    return;
+  }
+  pendingMiniReadiness = null;
+  miniEditorReady = true;
+  updateEditorReadiness();
+}
 
 function getMiniEditorState() {
   const bibleText = document.getElementById("bible-text");
@@ -1209,6 +1452,7 @@ function applyMiniEditorState(miniEditorJson) {
   if (!bibleText || !miniEditorJson) return;
 
   miniEditorApplyingState = true;
+  const applyGeneration = ++miniEditorApplyGeneration;
 
   if (miniEditorJson.bibleTextHtml) {
     bibleText.innerHTML = miniEditorJson.bibleTextHtml;
@@ -1234,7 +1478,9 @@ function applyMiniEditorState(miniEditorJson) {
   });
 
   setTimeout(() => {
+    if (applyGeneration !== miniEditorApplyGeneration) return;
     miniEditorApplyingState = false;
+    if (pendingMiniReadiness) void finishMiniEditorReadiness(pendingMiniReadiness);
   }, 300);
 }
 
@@ -1266,18 +1512,23 @@ function rememberPristineBibleTextForPage(
   }
 }
 
-function clearSavedMiniEditorStateForRenderedChapter() {
+function clearSavedMiniEditorStateForRenderedChapter({ privacyCleanup = false } = {}) {
   const bibleText = document.getElementById("bible-text");
   const annotationLayer = document.getElementById("bible-annotation-layer");
 
   miniEditorApplyingState = true;
+  const applyGeneration = ++miniEditorApplyGeneration;
 
   if (
     bibleText &&
-    miniEditorPristineBibleTextHtml
+    miniEditorPristineBibleTextHtml &&
+    (!privacyCleanup || miniEditorPristinePageKey === getCurrentBiblePageIdentity()?.pageKey)
   ) {
     bibleText.innerHTML =
       miniEditorPristineBibleTextHtml;
+  } else if (bibleText && privacyCleanup) {
+    // Without a verified pristine copy, do not leave private markup in the active DOM.
+    bibleText.replaceChildren();
   }
 
   if (annotationLayer) {
@@ -1302,7 +1553,9 @@ function clearSavedMiniEditorStateForRenderedChapter() {
   });
 
   setTimeout(() => {
+    if (applyGeneration !== miniEditorApplyGeneration) return;
     miniEditorApplyingState = false;
+    if (pendingMiniReadiness) void finishMiniEditorReadiness(pendingMiniReadiness);
   }, 120);
 }
 
@@ -1575,7 +1828,7 @@ function hasBibleSelectionContext() {
 }
 
 function handleMiniEditorKeyboardShortcuts(event) {
-  if (!editorToolsUnlocked) return;
+  if (!editorToolsUnlocked || !miniEditorReady) return;
   if (!event.ctrlKey && !event.metaKey) return;
   if (event.altKey) return;
 
@@ -1707,6 +1960,8 @@ async function queueCurrentMiniEditorStateLocally(
       pageUrl: window.location.pathname + window.location.search,
       bibleName: getCurrentBibleName(),
       bookChapterLabel: getCurrentBookChapterLabel(),
+      editorFence: miniEditorFence,
+      authorizationGeneration: miniEditorAuthorizationGeneration,
       miniEditorJson,
       hasHighlights: flags.hasHighlights,
       hasDrawings: flags.hasDrawings,
@@ -1734,6 +1989,8 @@ async function queueCurrentMiniEditorDeleteLocally(pageIdentity) {
       pageUrl: window.location.pathname + window.location.search,
       bibleName: getCurrentBibleName(),
       bookChapterLabel: getCurrentBookChapterLabel(),
+      editorFence: miniEditorFence,
+      authorizationGeneration: miniEditorAuthorizationGeneration,
       serverVersion: Number.isInteger(miniEditorVersion)
         ? miniEditorVersion
         : 0
@@ -1742,14 +1999,24 @@ async function queueCurrentMiniEditorDeleteLocally(pageIdentity) {
 }
 
 async function loadMiniEditorPageFromLocalCache(
-  pageIdentity
+  pageIdentity, context = null
 ) {
+  context = context || { owner: String(editorAuthenticatedUserId || ""), pageKey: pageIdentity.pageKey,
+    surface: "mini", editGeneration: miniLocalEditGeneration,
+    authorizationGeneration: await window.UserOfflineDB.getAuthorizationGeneration() };
+  if (!await editorLoadContextIsCurrent(context)) return;
   const cached =
     await window.UserData
       ?.getCachedMiniEditorPage?.(
-        editorAuthenticatedUserId,
+        context.owner,
         pageIdentity
       );
+
+  if (!await editorLoadContextIsCurrent(context)) return;
+  const verifiedFence = await getEditorFenceForLoad(context, cached?.pageKey || pageIdentity.pageKey);
+  if (!await editorLoadContextIsCurrent(context)) return;
+  miniEditorFence = verifiedFence;
+  miniEditorAuthorizationGeneration = context.authorizationGeneration;
 
   miniEditorVersion =
     Number(cached?.serverVersion) || 0;
@@ -1771,18 +2038,73 @@ async function loadMiniEditorPageFromLocalCache(
   }
 
   miniEditorLoaded = true;
+  updateMiniEditorRecoveryControl(cached);
+  void updateGroupedDeletionRecoveryControl(context, "mini_editor_page");
   initializeMiniEditorHistory();
   startBibleLayoutObservers();
   startMiniEditorObserver();
+  await finishMiniEditorReadiness(context);
+}
+
+function updateMiniEditorRecoveryControl(record) {
+  const status = getEditorSaveStatusElement();
+  if (!status?.parentElement) return;
+  let button = document.getElementById("mini-editor-retained-recovery");
+  if (!record?.recoveryRequired) { button?.remove(); return; }
+  if (!button) {
+    button = document.createElement("button"); button.id = "mini-editor-retained-recovery";
+    button.type = "button"; button.textContent = "Review saved annotations"; status.parentElement.appendChild(button);
+  }
+  setEditorSaveStatus("Annotations saved on this device only; recovery required before synchronization");
+  const owner = editorAuthenticatedUserId, pageKey = record.pageKey;
+  button.onclick = async () => {
+    const stillCurrent = () => editorAuthenticatedUserId === owner && miniEditorStoragePageKey === pageKey;
+    try {
+      const review = await window.UserData.reviewRecoveredMiniEditor(owner, pageKey);
+      if (!stillCurrent()) return;
+      if (!window.AppConflictDialog?.show) throw new Error("The annotation review dialog is unavailable. Your edit remains saved on this device.");
+      window.AppConflictDialog.show({ title: "Review saved annotations",
+        message: review.serverPage ? `Your saved annotations are displayed on this page. Server version ${review.serverPage.version} contains: ${JSON.stringify(review.serverPage.mini_editor_json || {})}` : "Your saved annotations are displayed on this page. The server annotations were deleted.",
+        detail: review.serverPage ? "Applying replaces the current server annotations with the saved annotations on this device. Choose Decide later to preserve both for review." : "Recreate these saved annotations, or keep them on this device for later. A new server record will not be overwritten.",
+        primaryLabel: review.serverPage ? "Apply saved edit" : "Recreate saved edit", secondaryLabel: "Decide later",
+        onPrimary: async () => {
+          if (!stillCurrent()) return;
+          try {
+            await window.UserData.applyReviewedMiniEditor(owner, review);
+            if (!stillCurrent()) return;
+            if (review.serverPage) button.remove(); setEditorSaveStatus("Annotations saved on this device; waiting to synchronize");
+          } catch (error) { if (stillCurrent()) setEditorSaveStatus(error.message || "Recovery failed; annotations remain saved on this device."); }
+        }
+      });
+    } catch (error) { if (stillCurrent()) setEditorSaveStatus(error.message || "Annotations remain saved on this device."); }
+  };
 }
 
 async function loadMiniEditorPage() {
   if (!editorToolsUnlocked) return;
 
+  if (miniEmergencyDirty) {
+    preserveVerseEmergencyBeforeClear(true);
+    setEditorSaveStatus("Unsaved annotations remain in this window. Save them before loading other content.");
+    return;
+  }
+  miniEditorReady = false;
+  updateEditorReadiness();
+  setEditorSaveStatus("Loading annotations...");
+
+  if (editorStorageAtRisk && miniEmergencyDirty && !confirm("Your annotations may not be saved on this device. Leave them open to export a recovery snapshot? Choose Cancel to stay.")) return;
+
   const pageIdentity =
     getCurrentBiblePageIdentity();
 
   if (!pageIdentity) return;
+
+  const loadContext = { owner: String(editorAuthenticatedUserId || ""), pageKey: pageIdentity.pageKey,
+    surface: "mini", editGeneration: miniLocalEditGeneration,
+    authorizationGeneration: await window.UserOfflineDB.getAuthorizationGeneration() };
+  if (!await editorLoadContextIsCurrent(loadContext)) return;
+
+  updateMiniEditorRecoveryControl(null);
 
   miniEditorConflictActive = false;
   miniEditorStoragePageKey =
@@ -1801,7 +2123,7 @@ async function loadMiniEditorPage() {
 
   if (editorShouldQueueLocally()) {
     await loadMiniEditorPageFromLocalCache(
-      pageIdentity
+      pageIdentity, loadContext
     );
     return;
   }
@@ -1813,12 +2135,17 @@ async function loadMiniEditorPage() {
         pageIdentity
       );
 
+  if (cachedMiniEditorPage && cachedMiniEditorPage.deleted !== true && cachedMiniEditorPage.miniEditorJson) {
+    await loadMiniEditorPageFromLocalCache(pageIdentity, loadContext);
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+  }
+
   if (
     cachedMiniEditorPage?.syncStatus === "pending" ||
     cachedMiniEditorPage?.syncStatus === "conflict"
   ) {
     await loadMiniEditorPageFromLocalCache(
-      pageIdentity
+      pageIdentity, loadContext
     );
 
     if (
@@ -1840,7 +2167,8 @@ async function loadMiniEditorPage() {
           pageIdentity.bibleChapterID
       });
 
-    const response = await fetch(
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+    const response = await window.UserData.studyOwnerFetch(loadContext.owner,
       `/api/mini-editor-page?${loadParams.toString()}`,
       {
         method: "GET",
@@ -1849,8 +2177,16 @@ async function loadMiniEditorPage() {
       }
     );
 
-    const result =
-      await parseResponseSafely(response);
+    const result = await response.json();
+
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+    if (result.page && (String(result.page.user_id || "") !== loadContext.owner ||
+        (String(result.page.page_key || "") !== String(pageIdentity.pageKey) &&
+          !(pageIdentity.bibleVersionID && pageIdentity.bibleChapterID &&
+            String(result.page.bible_version_id || "") === String(pageIdentity.bibleVersionID) &&
+            String(result.page.bible_chapter_id || "") === String(pageIdentity.bibleChapterID))))) {
+      throw new Error("The annotations response does not match this owner and page.");
+    }
 
     if (!response.ok) {
       throw new Error(
@@ -1858,6 +2194,11 @@ async function loadMiniEditorPage() {
         `Failed to load mini-editor page. Status: ${response.status}`
       );
     }
+
+    const verifiedFence = await getEditorFenceForLoad(loadContext, result.page?.page_key || pageIdentity.pageKey);
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
+    miniEditorFence = verifiedFence;
+    miniEditorAuthorizationGeneration = loadContext.authorizationGeneration;
 
     miniEditorVersion =
       result.page?.version
@@ -1890,24 +2231,35 @@ async function loadMiniEditorPage() {
       );
     }
 
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
     miniEditorLoaded = true;
     initializeMiniEditorHistory();
     startBibleLayoutObservers();
     startMiniEditorObserver();
+    await finishMiniEditorReadiness(loadContext);
   } catch (error) {
+    if (!await editorLoadContextIsCurrent(loadContext)) return;
     console.warn(
       "Using local mini-editor data because the server could not be reached:",
       error
     );
 
     await loadMiniEditorPageFromLocalCache(
-      pageIdentity
+      pageIdentity, loadContext
     );
   }
 }
 
 async function reloadMiniEditorPageAfterChapterRender() {
   if (!editorToolsUnlocked) return;
+
+  if (miniEmergencyDirty) {
+    preserveVerseEmergencyBeforeClear(true);
+    setEditorSaveStatus("Unsaved annotations remain in this window. Save them before loading other content.");
+    return;
+  }
+  miniEditorReady = false;
+  updateEditorReadiness();
 
   clearTimeout(miniEditorSaveTimer);
 
@@ -1935,6 +2287,8 @@ async function saveMiniEditorPage() {
     getCurrentBiblePageIdentity();
 
   if (!pageIdentity) return;
+  const localEditGeneration = miniLocalEditGeneration;
+  const saveOwner = editorAuthenticatedUserId;
 
   const miniEditorJson =
     getMiniEditorState();
@@ -2037,18 +2391,25 @@ async function saveMiniEditorPage() {
       return;
     }
 
-    await queueCurrentMiniEditorStateLocally(
+    const localSave = await queueCurrentMiniEditorStateLocally(
       pageIdentity,
       miniEditorJson,
       flags
     );
+    if (localSave?.staleEditorContext) {
+      preserveVerseEmergencyBeforeClear(true);
+      setEditorSaveStatus("These annotations were retained on this device for review because their editor context changed; they have not synchronized.");
+      return;
+    }
+    if (localEditGeneration === miniLocalEditGeneration) miniEmergencyDirty = false;
+    if (localSave?.recoveryRequired) updateMiniEditorRecoveryControl(localSave.page);
 
     if (queueOnly) {
       console.log(
         "Mini-editor state saved locally for later sync"
       );
       setEditorSaveStatus(
-        "Saved on this device"
+        localSave?.recoveryRequired ? "Annotations saved on this device only; recovery required before synchronization" : "Saved on this device"
       );
       return;
     }
@@ -2094,7 +2455,7 @@ async function saveMiniEditorPage() {
         "Mini-editor state remains queued for synchronization"
       );
       setEditorSaveStatus(
-        "Saved on this device"
+        cachedAfterSave?.recoveryRequired ? "Annotations saved on this device only; recovery required before synchronization" : "Saved on this device"
       );
       return;
     }
@@ -2118,6 +2479,14 @@ async function saveMiniEditorPage() {
     console.log("Mini-editor page saved");
     setEditorSaveStatus("Saved");
   } catch (error) {
+    if (["OWNER_AUTHORIZATION_CHANGED", "STUDY_OWNER_CONTEXT_CHANGED", "STUDY_OWNER_VERIFICATION_TIMEOUT"].includes(error?.code)) {
+      if (editorAuthenticatedUserId === saveOwner) {
+        preserveVerseEmergencyBeforeClear(true);
+        setEditorSaveStatus("Authorization changed. Unsaved annotations remain in this window and are not confirmed saved.");
+      }
+      return;
+    }
+    window.UserOfflineDB?.reportStorageFailure?.(error);
     if (
       editorPageIsLeaving ||
       document.visibilityState === "hidden"
@@ -2158,9 +2527,18 @@ async function saveMiniEditorPage() {
 
 function scheduleMiniEditorSave() {
   if (!editorToolsUnlocked) return;
-  if (!miniEditorLoaded) return;
   if (miniEditorApplyingState) return;
+  if (!miniEditorLoaded) {
+    miniLocalEditGeneration += 1;
+    miniEmergencyDirty = true;
+    preserveVerseEmergencyBeforeClear(true);
+    setEditorSaveStatus("Annotations are not saved and remain only in this window. Keep it open; plain-text copies cannot preserve drawings.");
+    return;
+  }
   if (miniEditorConflictActive) return;
+
+  miniLocalEditGeneration += 1; miniEmergencyDirty = true;
+  if (editorStorageAtRisk) window.dispatchEvent(new CustomEvent("user-offline-db-availability", { detail: window.UserOfflineDB?.getAvailability?.() || { status: "unavailable" } }));
 
   setEditorSaveStatus("Saving...");
 
@@ -2170,6 +2548,12 @@ function scheduleMiniEditorSave() {
     miniEditorSaveQueue = miniEditorSaveQueue.then(() => saveMiniEditorPage());
   }, 1200);
 }
+
+document.addEventListener("input", (event) => {
+  if (!miniEditorLoaded && event.isTrusted && event.target?.closest?.("#bible-text")) {
+    scheduleMiniEditorSave();
+  }
+});
 
 function startMiniEditorObserver() {
   const bibleText = document.getElementById("bible-text");
@@ -2436,6 +2820,7 @@ document.addEventListener("pointerdown", (event) => {
 // Mini-editor text formatting
 // ----------------------------------------------------
 function applyBibleFormat(className) {
+  if (!editorToolsUnlocked || !miniEditorReady) return;
   restoreBibleSelection();
 
   const selection = window.getSelection();
@@ -3320,6 +3705,7 @@ function showFreehandWarningDialog() {
 
 function setDrawingTool(tool, options = {}) {
   if (!drawingArea) return;
+  if (tool && (!editorToolsUnlocked || !miniEditorReady)) return;
 
   if (ANCHORED_DRAWING_TOOLS.has(tool)) {
     if (!window.AnchoredAnnotations?.createFromCurrentSelection) {
@@ -3486,6 +3872,7 @@ function clearDrawnAnnotations() {
 }
 
 function handleDrawingPointerDown(event) {
+  if (!editorToolsUnlocked || !miniEditorReady) return;
   if (activeDrawingTool !== "freehand" || !drawingArea || !annotationLayer) {
     return;
   }
@@ -3890,15 +4277,54 @@ window.undoMiniEditorChange = undoMiniEditorChange;
 window.redoMiniEditorChange = redoMiniEditorChange;
 window.toggleMobileToolbarMenu = toggleMobileToolbarMenu;
 window.closeMobileToolbarMenus = closeMobileToolbarMenus;
+window.canDeleteCurrentMyNotesGroup = (owner, pageKey) => {
+  if (String(owner || "") !== editorAuthenticatedUserId || !editorToolsUnlocked) return false;
+  const current = getCurrentBiblePageIdentity()?.pageKey || "";
+  if (String(pageKey || "") !== current && String(pageKey || "") !== quillNotesStoragePageKey &&
+      String(pageKey || "") !== miniEditorStoragePageKey) return true;
+  if (!quillEmergencyDirty && !miniEmergencyDirty) return true;
+  preserveVerseEmergencyBeforeClear(true);
+  setEditorSaveStatus("Save or preserve the current edits before deleting these notes.");
+  return false;
+};
 
 // ----------------------------------------------------
 // Keep the open editor aligned with successful background synchronization
 // ----------------------------------------------------
+window.addEventListener("user-data-conflict", (event) => {
+  const detail = event.detail || {}, page = getCurrentBiblePageIdentity();
+  if (detail.recovered && detail.userId === editorAuthenticatedUserId && page &&
+      [page.pageKey, quillNotesStoragePageKey, miniEditorStoragePageKey].includes(detail.entityKey)) {
+    setEditorSaveStatus("Server content changed. The saved edit remains on this device for review and has not synchronized.");
+  }
+});
+
 window.addEventListener("user-data-synced", (event) => {
   const detail = event.detail || {};
   const pageIdentity = getCurrentBiblePageIdentity();
 
   if (!pageIdentity) {
+    return;
+  }
+
+  if (detail.recovered && detail.userId === editorAuthenticatedUserId &&
+      [pageIdentity.pageKey, quillNotesStoragePageKey, miniEditorStoragePageKey].includes(detail.entityKey) &&
+      !quillEmergencyDirty && !miniEmergencyDirty) {
+    setEditorSaveStatus("The selected saved edit synchronized.");
+    const surface = detail.entityType === "quill_note" ? "quill" : "mini";
+    void window.UserOfflineDB.getAuthorizationGeneration().then(authorizationGeneration =>
+      updateGroupedDeletionRecoveryControl({ owner: detail.userId, pageKey: detail.entityKey, surface,
+        editGeneration: surface === "quill" ? quillLocalEditGeneration : miniLocalEditGeneration, authorizationGeneration }, detail.entityType)).catch(() => {});
+  }
+
+  if (detail.entityType === "my_notes_group" && detail.userId === editorAuthenticatedUserId &&
+      [pageIdentity.pageKey, quillNotesStoragePageKey, miniEditorStoragePageKey].includes(detail.entityKey)) {
+    if (quillEmergencyDirty || miniEmergencyDirty || detail.notePreserved || detail.pagePreserved) {
+      preserveVerseEmergencyBeforeClear(true);
+      setEditorSaveStatus("The saved notes were deleted, but local edits remain for review and have not synchronized.");
+      return;
+    }
+    void Promise.allSettled([loadQuillNotes(), loadMiniEditorPage()]);
     return;
   }
 
@@ -4017,11 +4443,22 @@ async function applySharedEditorAuthState(
     return;
   }
 
+  if (editorAuthenticatedUserId === userId && !editorToolsUnlocked &&
+      (quillEmergencyDirty || miniEmergencyDirty)) {
+    unlockEditorTools();
+    setEditorSaveStatus("Unsaved work remains in this window. Save or export your changes.");
+    return;
+  }
+
   const needsLoad =
     editorAuthenticatedUserId !== userId ||
     !editorToolsUnlocked ||
     !quillNotesLoaded ||
     !miniEditorLoaded;
+
+  if (editorAuthenticatedUserId && editorAuthenticatedUserId !== userId) {
+    if (!clearPrivateEditorStateForLogout()) return;
+  }
 
   editorAuthenticatedUserId =
     userId;
@@ -4032,15 +4469,30 @@ async function applySharedEditorAuthState(
     return;
   }
 
-  await loadQuillNotes();
-
-  const ready =
-    await waitForBibleTextContent();
-
-  if (ready) {
-    await loadMiniEditorPage();
+  const loadingResults = await Promise.allSettled([
+    loadQuillNotes(),
+    (async () => {
+      if (await waitForBibleTextContent()) await loadMiniEditorPage();
+      else setEditorSaveStatus("Annotations are unavailable until the Bible text loads.");
+    })()
+  ]);
+  if (loadingResults.some(result => result.status === "rejected") &&
+      editorToolsUnlocked && editorAuthenticatedUserId === userId) {
+    setEditorSaveStatus("Some editor content is unavailable. Keep this window open and retry when storage or connectivity is restored.");
   }
+  showVerseEmergencyRestore(userId);
 }
+
+window.addEventListener(
+  "auth-owner-transition-start",
+  () => {
+    setPrivateEditorHidden(true);
+    preserveVerseEmergencyBeforeClear(true);
+    clearTimeout(quillSaveTimer);
+    clearTimeout(miniEditorSaveTimer);
+    lockEditorTools();
+  }
+);
 
 window.addEventListener(
   "auth-state-changed",
@@ -4098,8 +4550,32 @@ Promise.resolve().then(async () => {
 // ----------------------------------------------------
 // Start editor auth check after all functions are loaded
 // ----------------------------------------------------
-checkEditorAuth();
-
+window.addEventListener("user-offline-db-availability", (event) => {
+  if (!["upgrade-pending", "upgrade-blocked", "incompatible", "unavailable", "write-failed"].includes(event.detail?.status)) return;
+  editorStorageAtRisk = true;
+  if (!quillEmergencyDirty && !miniEmergencyDirty) return;
+  preserveVerseEmergencyBeforeClear();
+  setEditorSaveStatus("Local storage unavailable. Unsaved work is only in this window.");
+  const status = getEditorSaveStatusElement();
+  if (!status?.parentElement) return;
+  let button = document.getElementById("verse-emergency-export");
+  if (!button) {
+    button = document.createElement("button"); button.id = "verse-emergency-export"; button.type = "button";
+    button.textContent = "Export editor recovery snapshot"; status.parentElement.appendChild(button);
+  }
+  button.onclick = async () => {
+    const owner = String(editorAuthenticatedUserId || ""), page = getCurrentBiblePageIdentity(), notesGeneration = quillLocalEditGeneration, miniGeneration = miniLocalEditGeneration;
+    try {
+      await window.UserOfflineDB.exportEmergencySnapshot({ owner, editor: "verse-editors",
+        authorized: () => Boolean(owner && editorToolsUnlocked && editorAuthenticatedUserId === owner &&
+          notesGeneration === quillLocalEditGeneration && miniGeneration === miniLocalEditGeneration &&
+          JSON.stringify(getCurrentBiblePageIdentity()) === JSON.stringify(page)),
+        snapshot: () => ({ page, notes: quillNotesLoaded ? { delta: quill.getContents(), text: quill.getText() } : null,
+          annotations: miniEditorLoaded ? getMiniEditorState() : null }) });
+      if (editorAuthenticatedUserId === owner && editorToolsUnlocked) setEditorSaveStatus("Export requested. Verify the file before leaving; import is not yet verified.");
+    } catch (error) { if (editorAuthenticatedUserId === owner && editorToolsUnlocked) setEditorSaveStatus(error.message || "Export failed. Keep this window open."); }
+  };
+});
 // Run observer setup once content is ready
 waitForBibleTextContent().then((ready) => {
   if (ready) {

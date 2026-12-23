@@ -12,10 +12,46 @@ window.AppShell = (() => {
   const CONTROL_RECOVERY_KEY = "appShellControlRecoveryAttempted";
   const CONTROL_WAIT_MS = 1400;
   const STARTUP_PROBE_DELAY_MS = 300;
+  const EXPECTED_RELEASE = "phase6-1-20261223";
+  const initialController = navigator.serviceWorker?.controller || null;
+  let shellReady = false;
+  let startupAttempt = null;
+  let retryStartup = false;
+  window.setTimeout(() => {
+    const notice = document.getElementById("app-shell-readiness");
+    if (!shellReady && notice) notice.textContent = "Editing is temporarily unavailable. Check your connection and try again.";
+  }, CONTROL_WAIT_MS * 2);
+
+  function setShellReady(value) {
+    if (shellReady === value) return;
+    shellReady = value;
+    const studyApp = document.getElementById("study-app");
+    if (studyApp) studyApp.inert = !value;
+    const notice = document.getElementById("app-shell-readiness");
+    if (notice) notice.hidden = value;
+    window.dispatchEvent(new CustomEvent("app-shell-readiness-changed", { detail: { ready: value } }));
+  }
+
+  function queryWorker(worker, type, extra = {}) {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      const timeout = window.setTimeout(() => { channel.port1.close(); resolve(null); }, CONTROL_WAIT_MS);
+      channel.port1.onmessage = ({ data }) => {
+        window.clearTimeout(timeout);
+        channel.port1.close();
+        resolve(data);
+      };
+      try { worker.postMessage({ type, ...extra }, [channel.port2]); }
+      catch (_error) { window.clearTimeout(timeout); channel.port1.close(); resolve(null); }
+    });
+  }
+
+  function mayNavigateDuringStartup() {
+    return !shellReady && window.__appShellStartupInteraction?.observed === false;
+  }
 
   let registrationPromise = null;
   let probePromise = null;
-  let controlRecoveryPromise = null;
   let controlRecoveryTimer = null;
 
   const degradedReasons = new Set();
@@ -106,7 +142,18 @@ window.AppShell = (() => {
               scope: "/"
             }
           )
-          .catch((error) => {
+          .then(registration => {
+            const observe = worker => {
+              if (!worker) return;
+              worker.addEventListener("statechange", () => {
+                if (worker.state === "installed" && !shellReady) void ensureControlled();
+              });
+            };
+            observe(registration.installing);
+            registration.addEventListener("updatefound", () => observe(registration.installing));
+            return registration;
+          }).catch((error) => {
+            registrationPromise = null;
             console.warn(
               "Application shell registration failed:",
               error
@@ -123,9 +170,7 @@ window.AppShell = (() => {
       return Promise.resolve(null);
     }
 
-    register();
-
-    return navigator.serviceWorker.ready
+    return register().then(registration => registration ? navigator.serviceWorker.ready : null)
       .catch(() => null);
   }
 
@@ -153,55 +198,9 @@ window.AppShell = (() => {
     }
   }
 
-  function waitForController(timeoutMs = CONTROL_WAIT_MS) {
-    if (navigator.serviceWorker.controller) {
-      return Promise.resolve(
-        navigator.serviceWorker.controller
-      );
-    }
-
-    return new Promise((resolve) => {
-      let settled = false;
-
-      const finish = (controller = null) => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        navigator.serviceWorker.removeEventListener(
-          "controllerchange",
-          handleControllerChange
-        );
-        window.clearTimeout(timeoutId);
-        resolve(controller);
-      };
-
-      const handleControllerChange = () => {
-        if (navigator.serviceWorker.controller) {
-          finish(
-            navigator.serviceWorker.controller
-          );
-        }
-      };
-
-      navigator.serviceWorker.addEventListener(
-        "controllerchange",
-        handleControllerChange
-      );
-
-      const timeoutId = window.setTimeout(
-        () => finish(null),
-        timeoutMs
-      );
-    });
-  }
-
-  function scheduleControlRecoveryNavigation() {
-    if (navigator.serviceWorker.controller) {
-      clearSessionFlag(CONTROL_RECOVERY_KEY);
-      return false;
-    }
+  function scheduleControlRecoveryNavigation(allowControlled = false) {
+    if (!mayNavigateDuringStartup()) return false;
+    if (navigator.serviceWorker.controller && !allowControlled) return false;
 
     if (
       readSessionFlag(CONTROL_RECOVERY_KEY) === "1" ||
@@ -219,10 +218,8 @@ window.AppShell = (() => {
       () => {
         controlRecoveryTimer = null;
 
-        if (navigator.serviceWorker.controller) {
-          clearSessionFlag(
-            CONTROL_RECOVERY_KEY
-          );
+        if (!mayNavigateDuringStartup()) {
+          clearSessionFlag(CONTROL_RECOVERY_KEY);
           return;
         }
 
@@ -240,40 +237,33 @@ window.AppShell = (() => {
     if (!canRegister()) {
       return null;
     }
-
-    if (navigator.serviceWorker.controller) {
-      clearSessionFlag(CONTROL_RECOVERY_KEY);
-      return navigator.serviceWorker.controller;
-    }
-
-    if (controlRecoveryPromise) {
-      return controlRecoveryPromise;
-    }
-
-    controlRecoveryPromise = (async () => {
-      const registration = await ready();
-
-      if (!registration || !registration.active) {
-        return null;
-      }
-
-      const controller =
-        await waitForController();
-
+    if (shellReady) return navigator.serviceWorker.controller;
+    if (startupAttempt) { retryStartup = true; return startupAttempt; }
+    startupAttempt = (async () => {
+      const controller = navigator.serviceWorker.controller;
       if (controller) {
-        clearSessionFlag(
-          CONTROL_RECOVERY_KEY
-        );
-        return controller;
+        const identity = await queryWorker(controller, "app-shell-release-check");
+        if (controller !== navigator.serviceWorker.controller) return null;
+        if (identity?.verified === true && identity.release === EXPECTED_RELEASE) {
+          if (controller === initialController) {
+            clearSessionFlag(CONTROL_RECOVERY_KEY);
+            setShellReady(true);
+            return controller;
+          }
+          scheduleControlRecoveryNavigation(true);
+          return null;
+        }
       }
-
-      scheduleControlRecoveryNavigation();
+      const registration = await Promise.race([
+        ready(), new Promise(resolve => window.setTimeout(() => resolve(null), CONTROL_WAIT_MS))
+      ]);
+      if (!controller && registration?.active) scheduleControlRecoveryNavigation();
       return null;
     })().finally(() => {
-      controlRecoveryPromise = null;
+      startupAttempt = null;
+      if (retryStartup && !shellReady) { retryStartup = false; queueMicrotask(() => void ensureControlled()); }
     });
-
-    return controlRecoveryPromise;
+    return startupAttempt;
   }
 
   function shouldReloadAfterReconnect() {
@@ -285,6 +275,7 @@ window.AppShell = (() => {
   }
 
   function reloadAfterReconnectIfNeeded() {
+    if (shellReady) return;
     if (!shouldReloadAfterReconnect()) {
       return;
     }
@@ -306,9 +297,7 @@ window.AppShell = (() => {
       // If session storage is unavailable, still allow one recovery reload.
     }
 
-    window.setTimeout(() => {
-      window.location.reload();
-    }, 75);
+    void ensureControlled();
   }
 
   async function probe(options = {}) {
@@ -485,6 +474,7 @@ window.AppShell = (() => {
           clearSessionFlag(
             CONTROL_RECOVERY_KEY
           );
+          if (!shellReady) void ensureControlled();
         }
       }
     );
@@ -496,7 +486,7 @@ window.AppShell = (() => {
           event.data &&
           event.data.type ===
             "app-shell-active" &&
-          !navigator.serviceWorker.controller
+          !shellReady
         ) {
           ensureControlled();
         }
@@ -533,6 +523,7 @@ window.AppShell = (() => {
       probe({
         reason: "browser-online"
       });
+      if (!shellReady) void ensureControlled();
     }
   );
 
@@ -602,6 +593,7 @@ window.AppShell = (() => {
     clearDegraded,
     reportNetworkFailure,
     reportNetworkSuccess,
-    hasServiceFailure
+    hasServiceFailure,
+    isReady: () => shellReady
   });
 })();

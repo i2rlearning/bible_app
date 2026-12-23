@@ -2472,16 +2472,25 @@
     const studyId = state.activeStudyId || "";
     const baseVersion = state.activeStudyVersion;
     const ownerId = String(state.loadedStudyUserId || window.UserData.getLiveAuthenticatedUserId() || "");
+    const ownerGeneration = studyOwnerGeneration;
+    const editorGeneration = state.editorGeneration;
+    const statusIsCurrent = () => generation === localStudyAutoSaveGeneration &&
+      ownerGeneration === studyOwnerGeneration && editorGeneration === state.editorGeneration &&
+      ownerId === state.loadedStudyUserId && hasCurrentStudyOwnerAuthorization() &&
+      draftKey === state.localDraftKey && state.hasUnsavedChanges;
 
     if (showStatus) {
       setSaveState("Saving draft on this device...");
     }
 
+    let authorizationFailed = false;
     const runSave = async () => {
       if (generation !== localStudyAutoSaveGeneration || !ownerId ||
           String(window.UserData?.getLiveAuthenticatedUserId?.() || "") !== ownerId ||
           String(state.loadedStudyUserId || "") !== ownerId) return null;
-      if (!(await isAuthorizedStudyOwner(ownerId)) || generation !== localStudyAutoSaveGeneration ||
+      try { await window.UserData.requireAuthorizedStudyOwner(ownerId); }
+      catch (error) { authorizationFailed = true; throw error; }
+      if (generation !== localStudyAutoSaveGeneration ||
           String(window.UserData?.getLiveAuthenticatedUserId?.() || "") !== ownerId ||
           String(state.loadedStudyUserId || "") !== ownerId) return null;
       return window.UserData.saveStudyDraft({ draftKey, studyId, baseVersion, data: snapshot });
@@ -2494,24 +2503,25 @@
       const draft = await queuedSave;
 
       if (
-        showStatus &&
-        generation === localStudyAutoSaveGeneration &&
-        draftKey === state.localDraftKey &&
-        state.hasUnsavedChanges
+        showStatus && draft && statusIsCurrent()
       ) {
         setSaveState("Draft saved on this device", "success");
       }
 
       return draft;
     } catch (error) {
+      window.UserOfflineDB?.reportStorageFailure?.(error);
       console.error("Study Desk local autosave failed:", error);
 
       if (
-        showStatus &&
-        generation === localStudyAutoSaveGeneration &&
-        state.hasUnsavedChanges
+        showStatus && statusIsCurrent()
       ) {
-        setSaveState("Draft save failed");
+        const availability = window.UserOfflineDB?.getAvailability?.().status;
+        setSaveState(availability && !["available", "unknown"].includes(availability)
+          ? "Local storage unavailable. Unsaved work is only in this window."
+          : authorizationFailed
+            ? "Draft not saved. Your account could not be verified."
+            : "Draft save failed. Unsaved work is only in this window.");
       }
 
       return null;
@@ -2569,9 +2579,14 @@
   }
 
   function markDirty() {
+    studyEmergencySequence += 1;
     state.hasUnsavedChanges = true;
     setSaveState("Unsaved changes");
     scheduleLocalStudyAutosave();
+    const availability = window.UserOfflineDB?.getAvailability?.();
+    if (availability && !["available", "unknown"].includes(availability.status)) {
+      window.dispatchEvent(new CustomEvent("user-offline-db-availability", { detail: availability }));
+    }
   }
 
   function confirmDiscardUnsavedChanges() {
@@ -2597,6 +2612,17 @@
     cancelLocalStudyAutosave();
     setSaveState(message, "success");
   }
+
+  function studyRequiresReview(record) {
+    return record?.recoveryRequired === true || Boolean(record?.studyRecovery);
+  }
+
+  function showStudyReviewRequired() {
+    state.hasUnsavedChanges = false;
+    cancelLocalStudyAutosave();
+    setSaveState("Saved on this device — review required");
+    setStatus("This Study edit is saved on this device but cannot synchronize until it is reviewed. Study recovery tools are not yet available.", "warning", 0);
+  }
   
   function setListStatus(message, type) {
     if (!els.listStatus) return;
@@ -2613,7 +2639,12 @@
     els.saveState.classList.toggle("is-success", type === "success");
   }
 
+  const privateStudyModalVisibility = new Map();
   function showAuthChecking() {
+    for (const modal of document.querySelectorAll('.study-modal, .app-conflict-dialog')) {
+      if (!privateStudyModalVisibility.has(modal)) privateStudyModalVisibility.set(modal, modal.style.visibility);
+      modal.style.visibility = 'hidden';
+    }
     if (els.authMessage) {
       els.authMessage.hidden = true;
     }
@@ -2644,6 +2675,8 @@
     }
     if (els.authMessage) els.authMessage.hidden = true;
     if (els.app) els.app.hidden = false;
+    for (const [modal, visibility] of privateStudyModalVisibility) modal.style.visibility = visibility;
+    privateStudyModalVisibility.clear();
   
     if (els.search) {
       els.search.disabled = false;
@@ -2655,6 +2688,10 @@
   let expectedStudyOwnerId = "";
   let authorizedStudyOwnerId = "";
   let studyOwnerCheckSequence = 0;
+  let studyEmergencySequence = 0;
+  const pendingStudyEmergencies = new Map();
+  let categoryEmergencySequence = 0;
+  const pendingCategoryEmergencies = new Map();
   const STUDY_OWNER_RECHECK_MS = 15000;
 
   function hasCurrentStudyOwnerAuthorization() {
@@ -2770,7 +2807,51 @@
       }, delay);
   }
 
+  function captureStudyEmergencyBeforeClear(force = false) {
+      const unavailable = force || !["available", "unknown"].includes(window.UserOfflineDB?.getAvailability?.().status || "unknown");
+      const originalOwner = String(state.loadedStudyUserId || "");
+      if (!state.hasUnsavedChanges) return true;
+      if (unavailable && state.hasUnsavedChanges && originalOwner && authorizedStudyOwnerId === originalOwner) {
+        const context = String(state.activeStudyId || state.localDraftKey || "new-study");
+        try {
+          const data = { study: collectStudyData(), studyId: state.activeStudyId || "", baseVersion: state.activeStudyVersion,
+            quillDelta: state.quill?.getContents?.() || null };
+          const key = JSON.stringify([originalOwner, context]);
+          if (window.UserOfflineDB.preserveEmergencySnapshot({ owner: originalOwner, editor: "study-desk", context,
+            sequence: studyEmergencySequence, data })) pendingStudyEmergencies.set(key, { owner: originalOwner, context, sequence: studyEmergencySequence });
+          return Number(pendingStudyEmergencies.get(key)?.sequence) >= studyEmergencySequence;
+        } catch (error) { console.error("Could not retain the unsaved Study in memory:", error?.name || "Error"); }
+      }
+      return false;
+  }
+
+  function captureCategoryEmergencyBeforeClear() {
+    const owner = String(state.loadedStudyUserId || authorizedStudyOwnerId || "");
+    const newName = String(els.newCategoryName?.value || "");
+    const edits = Array.from(els.categoryList?.querySelectorAll(".study-category-inline-row.is-dirty") || []).map((row) => ({
+      id: String(row.dataset.categoryId || ""),
+      originalName: String(row.dataset.originalName || ""),
+      name: String(row.querySelector(".study-category-inline-input")?.value || "")
+    }));
+    if (!newName.trim() && !edits.length) return true;
+    if (!owner || authorizedStudyOwnerId !== owner || edits.some((edit) => !edit.id)) return false;
+    try {
+      const sequence = ++categoryEmergencySequence;
+      const context = `category-manager:${sequence}`;
+      if (!window.UserOfflineDB.preserveEmergencySnapshot({ owner, editor: "study-category", context, sequence, data: { newName, edits } })) return false;
+      const pending = pendingCategoryEmergencies.get(owner) || [];
+      pending.push({ context, sequence });
+      pendingCategoryEmergencies.set(owner, pending);
+      return true;
+    } catch (error) {
+      console.error("Could not retain unsaved Category edits in memory:", error?.name || "Error");
+      return false;
+    }
+  }
+
   function clearStudyDeskOwnerDisplay() {
+      showAuthChecking();
+      const preserved = captureStudyEmergencyBeforeClear(true) && captureCategoryEmergencyBeforeClear();
       studyOwnerCheckSequence += 1;
       authorizedStudyOwnerId = "";
       studyOwnerGeneration += 1;
@@ -2780,6 +2861,10 @@
       showAuthChecking();
       studyLoadPromise = null;
       clearStudyAuthRetry();
+      if (!preserved) return false;
+      if (els.newCategoryName) els.newCategoryName.value = "";
+      els.categoryList?.replaceChildren();
+      byId("category-emergency-restore")?.remove();
       state.retainedProtectedStudyDraft = null;
       clearRetainedProtectedDraftNotice();
       const retainedModal = byId("study-retained-protected-draft-modal");
@@ -2787,6 +2872,11 @@
 
       state.studies = [];
       state.categories = [];
+      state.filter = "all";
+      state.lastCategoryId = "";
+      state.managedCategoryId = "";
+      renderCategoryDropdown();
+      renderFilterTabs();
       state.availableTags = [];
       resetManagedTagScriptureState();
       state.managedTagId = "";
@@ -2823,6 +2913,7 @@
       }
       if (els.list) els.list.replaceChildren();
       applyStudyToForm(getEmptyStudy());
+      return true;
   }
 
   function handleStudyDeskAuthState(user, revalidateOnly = false) {
@@ -2847,7 +2938,7 @@
       return;
     }
     if (expectedStudyOwnerId && expectedStudyOwnerId !== incomingOwnerId) {
-      clearStudyDeskOwnerDisplay();
+      if (!clearStudyDeskOwnerDisplay()) return;
     }
     expectedStudyOwnerId = incomingOwnerId;
     const generation = studyOwnerGeneration;
@@ -2859,12 +2950,17 @@
       if (generation !== studyOwnerGeneration || sequence !== studyOwnerCheckSequence ||
           expectedStudyOwnerId !== incomingOwnerId) return;
       authorizedStudyOwnerId = incomingOwnerId;
-      if (revalidateOnly && state.hasLoaded) return;
+      showStudyEmergencyRestore(incomingOwnerId);
+      if (revalidateOnly && state.hasLoaded) {
+        showApp();
+        return;
+      }
       applyAuthorizedStudyDeskAuthState(incomingOwnerId);
     }).catch((error) => {
       if (generation !== studyOwnerGeneration || sequence !== studyOwnerCheckSequence ||
           expectedStudyOwnerId !== incomingOwnerId) return;
       if (getSharedStudyAuthState() === "checking" || error?.code === "STUDY_OWNER_VERIFICATION_TIMEOUT") {
+        captureStudyEmergencyBeforeClear(true);
         authorizedStudyOwnerId = "";
         showAuthChecking();
         return;
@@ -2909,8 +3005,48 @@
       studyLoadPromise = promise;
     }
   }
+
+  function showStudyEmergencyRestore(owner) {
+    if (![...pendingStudyEmergencies.values()].some(item => item.owner === owner) || !els.saveState?.parentElement) return;
+    let button = document.getElementById("study-emergency-restore");
+    if (!button) {
+      button = document.createElement("button"); button.id = "study-emergency-restore"; button.type = "button";
+      button.textContent = "Restore unsaved Study from this window"; els.saveState.parentElement.appendChild(button);
+    }
+    button.onclick = async () => {
+      const pending = [...pendingStudyEmergencies.values()].find(item => item.owner === owner), generation = studyOwnerGeneration, editorGeneration = state.editorGeneration;
+      if (!pending || pending.owner !== owner || state.hasUnsavedChanges || !state.hasLoaded || studyLoadPromise) {
+        setSaveState("Finish or preserve current edits before restoring the earlier Study."); return;
+      }
+      try {
+        await window.UserOfflineDB.accessEmergencySnapshot(owner, "study-desk", pending.context,
+          () => generation === studyOwnerGeneration && editorGeneration === state.editorGeneration && hasCurrentStudyOwnerAuthorization() && !state.hasUnsavedChanges && state.hasLoaded && !studyLoadPromise,
+          (saved) => {
+            if (!saved) return;
+            applyStudyToForm({ ...saved.data.study, id: saved.data.studyId || undefined, version: saved.data.baseVersion });
+            if (saved.data.quillDelta && state.quill) state.quill.setContents(saved.data.quillDelta, "silent");
+            markDirty(); pendingStudyEmergencies.delete(JSON.stringify([owner, pending.context])); button.remove();
+            setSaveState("Restored in this window only. Save or export your changes.");
+          });
+      } catch (error) { if (generation === studyOwnerGeneration && hasCurrentStudyOwnerAuthorization()) setSaveState(error.message || "The original owner must be verified before recovery."); }
+    };
+  }
   
   function bindStudyDeskAuthState() {
+    window.addEventListener("auth-owner-transition-start", () => {
+      showAuthChecking();
+      captureStudyEmergencyBeforeClear(true);
+      if (captureCategoryEmergencyBeforeClear()) {
+        if (els.newCategoryName) els.newCategoryName.value = "";
+        els.categoryList?.replaceChildren();
+        byId("category-emergency-restore")?.remove();
+      }
+      studyOwnerCheckSequence += 1;
+      studyOwnerGeneration += 1;
+      state.studyLoadGeneration += 1;
+      cancelLocalStudyAutosave();
+      authorizedStudyOwnerId = "";
+    });
     function applySharedAuthState(detail = {}) {
       const sharedState =
         String(
@@ -3023,6 +3159,7 @@
     const owner = String(expectedStudyOwnerId || state.loadedStudyUserId || "");
     const generation = studyOwnerGeneration;
     if (!owner || !window.UserData?.studyOwnerFetch) throw new Error("The Study owner could not be verified.");
+    const authorizationGeneration = await window.UserOfflineDB.getAuthorizationGeneration();
     const response = await window.UserData.studyOwnerFetch(owner, url, {
       credentials: "include",
       ...options,
@@ -3037,11 +3174,13 @@
     try {
       result = await response.json();
     } catch (error) {
+      if (error?.code === "STUDY_OWNER_CONTEXT_CHANGED" || error?.code === "STUDY_OWNER_MISMATCH") throw error;
       result = { ok: false, message: "Unexpected server response" };
     }
 
     if (generation !== studyOwnerGeneration || expectedStudyOwnerId !== owner ||
-        !(await isAuthorizedStudyOwner(owner)) || generation !== studyOwnerGeneration || expectedStudyOwnerId !== owner) {
+        !(await isAuthorizedStudyOwner(owner)) || generation !== studyOwnerGeneration || expectedStudyOwnerId !== owner ||
+        authorizationGeneration !== await window.UserOfflineDB.getAuthorizationGeneration()) {
       throw new Error("The Study owner changed while the request was pending.");
     }
 
@@ -5527,11 +5666,32 @@
     }
   }
 
+  let studyReadinessLoad = 0;
+
   async function loadStudy(id) {
     if (!id) return;
+    const readinessLoad = ++studyReadinessLoad;
+    const actions = els.saveButton?.parentElement;
+    if (els.form) els.form.inert = true;
+    if (actions) actions.inert = true;
+    const revealReadyStudy = () => {
+      if (readinessLoad !== studyReadinessLoad || !hasCurrentStudyOwnerAuthorization()) return;
+      if (els.form) els.form.inert = false;
+      if (actions) actions.inert = false;
+    };
+    try {
+      await loadStudyContent(id, revealReadyStudy);
+    } finally {
+      revealReadyStudy();
+    }
+  }
 
-    const loadGeneration = ++state.studyLoadGeneration;
-    const isCurrentLoad = () => loadGeneration === state.studyLoadGeneration;
+  async function loadStudyContent(id, revealReadyStudy) {
+    if (!id) return;
+
+    let loadGeneration = ++state.studyLoadGeneration;
+    const loadEditSequence = studyEmergencySequence;
+    const isCurrentLoad = () => loadGeneration === state.studyLoadGeneration && loadEditSequence === studyEmergencySequence;
     let expectedOwnerId = "";
     const isCurrentLoadContext = () => {
       const liveOwnerId = String(window.UserData?.getLiveAuthenticatedUserId?.() || "");
@@ -5702,10 +5862,14 @@
         return;
       }
 
+      if (studyRequiresReview(locallyCreated)) {
+        setStatus("This Study has a locally retained edit that requires review before it can synchronize. Study recovery tools are not yet available.", "warning", 0);
+        return;
+      }
+
       if (
         locallyCreated?.study &&
         locallyCreated.deleted !== true &&
-        Number(locallyCreated.serverVersion) === 0 &&
         ["pending", "sending"].includes(
           locallyCreated.syncStatus
         )
@@ -5745,6 +5909,14 @@
         showRetainedProtectedDraftIfCurrent(retainedProtectedDraft, trustedUserId, id);
         setStatus("");
         return;
+      }
+
+      if (locallyCreated?.study && locallyCreated.deleted !== true && locallyCreated.syncStatus === "clean") {
+        applyStudyToForm(locallyCreated.study);
+        loadGeneration = state.studyLoadGeneration;
+        renderStudyList();
+        showRetainedProtectedDraftIfCurrent(retainedProtectedDraft, trustedUserId, id);
+        revealReadyStudy?.();
       }
 
       const result = await fetchJson(
@@ -6073,18 +6245,16 @@
           return;
         }
 
-        await deleteLocalStudyDraftForUser(
-          userId,
-          localDraftKeyBeforeSave
-        );
-
-        if (!isCurrentEditorSaveContext(saveContext)) {
+        if (queued?.recoveryRequired || studyRequiresReview(queued?.study)) {
+          showStudyReviewRequired();
           return;
         }
 
         if (
           studyDeskConnectionUnavailable()
         ) {
+          await deleteLocalStudyDraftForUser(userId, localDraftKeyBeforeSave);
+          if (!isCurrentEditorSaveContext(saveContext)) return;
           upsertStudyInState(localStudy);
           applyStudyToForm(localStudy);
           renderStudyList();
@@ -6113,6 +6283,13 @@
         if (!isCurrentEditorSaveContext(saveContext)) {
           return;
         }
+
+        if (studyRequiresReview(cached)) {
+          showStudyReviewRequired();
+          return;
+        }
+        await deleteLocalStudyDraftForUser(userId, localDraftKeyBeforeSave);
+        if (!isCurrentEditorSaveContext(saveContext)) return;
 
         if (
           cached?.syncStatus === "pending" ||
@@ -6166,6 +6343,9 @@
         );
         markClean("Saved just now");
       } catch (error) {
+        if (["OWNER_AUTHORIZATION_CHANGED", "STUDY_OWNER_CONTEXT_CHANGED", "STUDY_OWNER_VERIFICATION_TIMEOUT"].includes(error?.code)) {
+          if (isCurrentEditorSaveContext(saveContext)) captureStudyEmergencyBeforeClear(true);
+        } else window.UserOfflineDB?.reportStorageFailure?.(error);
         console.error(
           "Create Study error:",
           error
@@ -6233,21 +6413,18 @@
 
       if (!isCurrentEditorSaveContext(saveContext) || !(await isAuthorizedStudyOwner(userId)) ||
           !isCurrentEditorSaveContext(saveContext)) return;
-      await deleteLocalStudyDraftForUser(
-        userId,
-        localDraftKeyBeforeSave
-      );
-
-      if (!isCurrentEditorSaveContext(saveContext)) {
+      if (queued?.recoveryRequired || studyRequiresReview(queued?.study)) {
+        showStudyReviewRequired();
         return;
       }
-
       upsertStudyInState(localStudy);
       renderStudyList();
 
       if (
         studyDeskConnectionUnavailable()
       ) {
+        await deleteLocalStudyDraftForUser(userId, localDraftKeyBeforeSave);
+        if (!isCurrentEditorSaveContext(saveContext)) return;
         setStatus(
           "Study saved on this device. It will sync when you are back online.",
           "success"
@@ -6269,6 +6446,14 @@
           userId,
           saveContext.studyId
         );
+
+      if (!isCurrentEditorSaveContext(saveContext)) return;
+      if (studyRequiresReview(cached)) {
+        showStudyReviewRequired();
+        return;
+      }
+      await deleteLocalStudyDraftForUser(userId, localDraftKeyBeforeSave);
+      if (!isCurrentEditorSaveContext(saveContext)) return;
 
       if (
         cached?.syncStatus ===
@@ -6337,6 +6522,9 @@
       );
       markClean("Saved just now");
     } catch (error) {
+      if (["OWNER_AUTHORIZATION_CHANGED", "STUDY_OWNER_CONTEXT_CHANGED", "STUDY_OWNER_VERIFICATION_TIMEOUT"].includes(error?.code)) {
+        if (isCurrentEditorSaveContext(saveContext)) captureStudyEmergencyBeforeClear(true);
+      } else window.UserOfflineDB?.reportStorageFailure?.(error);
       console.error(
         "Save Study error:",
         error
@@ -8527,6 +8715,50 @@
     }
   }
 
+  function showCategoryEmergencyRestore() {
+    const owner = authorizedStudyOwnerId;
+    if (!owner || !pendingCategoryEmergencies.has(owner) || !els.newCategoryName?.parentElement) return;
+    let button = byId("category-emergency-restore");
+    if (!button) {
+      button = document.createElement("button");
+      button.id = "category-emergency-restore";
+      button.type = "button";
+      button.textContent = "Review unsaved Category edits from this window";
+      els.newCategoryName.parentElement.appendChild(button);
+    }
+    button.onclick = async () => {
+      const generation = studyOwnerGeneration;
+      const pending = pendingCategoryEmergencies.get(owner)?.[0];
+      const current = () => generation === studyOwnerGeneration && owner === authorizedStudyOwnerId &&
+        pendingCategoryEmergencies.get(owner)?.[0] === pending && hasCurrentStudyOwnerAuthorization() && !els.categoryModal.hidden;
+      try {
+        if (!pending) return;
+        await window.UserOfflineDB.accessEmergencySnapshot(owner, "study-category", pending.context, current, (saved) => {
+          if (!saved || !current()) return;
+          const rows = Array.from(els.categoryList.querySelectorAll(".study-category-inline-row"));
+          const targets = saved.data.edits.map((edit) => ({ edit, row: rows.find((row) => row.dataset.categoryId === edit.id) }));
+          if (els.newCategoryName.value.trim() || rows.some((row) => row.classList.contains("is-dirty")) ||
+              targets.some(({ edit, row }) => !row || row.dataset.originalName !== edit.originalName)) {
+            setStatus("Finish current Category edits or resolve changed Categories before restoring the earlier edits. The earlier edits remain in this window only.", "warning", 0);
+            return;
+          }
+          els.newCategoryName.value = saved.data.newName;
+          for (const { edit, row } of targets) {
+            const input = row.querySelector(".study-category-inline-input");
+            input.value = edit.name;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          pendingCategoryEmergencies.get(owner).shift();
+          if (!pendingCategoryEmergencies.get(owner).length) pendingCategoryEmergencies.delete(owner);
+          button.remove();
+          setStatus("Category edits restored in this window only. Save them before leaving.", "warning", 0);
+        });
+      } catch (error) {
+        if (current()) setStatus(error.message || "Verify the original owner before restoring Category edits.", "warning", 0);
+      }
+    };
+  }
+
   function openCategoryManager() {
     if (!els.categoryModal) return;
     if (!state.managedCategoryId && state.categories[0]) {
@@ -8536,6 +8768,7 @@
     updateCategoryManagerIntroText();
     hideCategoryColorControls();
     renderCategoryManager();
+    showCategoryEmergencyRestore();
     els.categoryModal.hidden = false;
     showFirstStudyCategoryConflict();
     if (els.newCategoryName) els.newCategoryName.focus();
@@ -9036,6 +9269,12 @@
   function createCategoryInlineEditorRow(category) {
     const row = document.createElement("div");
     row.className = "study-category-inline-row";
+    row.dataset.categoryId = String(category.id || "");
+    row.dataset.originalName = String(category.name || "");
+    const recoveryRecord = state.categorySyncRecords.find((record) =>
+      String(record?.categoryId || "") === String(category.id || "") &&
+      record?.recoveryRequired === true
+    );
 
     const input = document.createElement("input");
     input.type = "text";
@@ -9083,6 +9322,59 @@
 
     updateSaveState();
     row.append(input, saveButton, deleteButton);
+    if (recoveryRecord) {
+      const notice = document.createElement("span");
+      notice.textContent = "Saved on this device only; not synchronized. Recovery is required.";
+      notice.setAttribute("role", "status");
+      const reviewButton = document.createElement("button");
+      reviewButton.type = "button";
+      reviewButton.textContent = "Review saved edit";
+      reviewButton.addEventListener("click", async () => {
+        const current = state.categorySyncRecords.find((record) =>
+          String(record?.categoryId || "") === String(category.id || "") &&
+          record?.recoveryRequired === true
+        );
+        if (!current || !window.AppConflictDialog?.show) return;
+        const ownerGeneration = studyOwnerGeneration;
+        const owner = await getTrustedStudyUserId();
+        if (!owner || ownerGeneration !== studyOwnerGeneration) return;
+        let review;
+        try {
+          review = await window.UserData.reviewRecoveredStudyCategory(owner, current.categoryId);
+        } catch (error) {
+          if (ownerGeneration !== studyOwnerGeneration) return;
+          window.AppConflictDialog.show({
+            title: "Category edit saved on this device",
+            message: `Saved edit: “${String(current.category?.name || "")}”`,
+            detail: error.message || "The saved edit is not ready for recovery. It remains on this device.",
+            primaryLabel: "Close review", secondaryLabel: false
+          });
+          return;
+        }
+        if (ownerGeneration !== studyOwnerGeneration) return;
+        window.AppConflictDialog.show({
+          key: `category-retained:${current.categoryId}:${current.localGeneration || ""}`,
+          title: "Review saved Category edit",
+          message: `Saved on this device: “${String(review.localName || "")}”. Current server Category: “${String(review.serverCategory.name || "")}”.`,
+          detail: "Apply your saved edit to the current server Category, or keep it on this device for later. Another server change will require review.",
+          primaryLabel: "Apply saved edit",
+          secondaryLabel: "Decide later",
+          onPrimary: async () => {
+            try {
+              await window.UserData.applyReviewedStudyCategory(owner, review);
+              if (ownerGeneration !== studyOwnerGeneration) return;
+              await refreshCategoryStateFromLocalData({ refreshOnline: false });
+              if (ownerGeneration !== studyOwnerGeneration) return;
+              renderCategoryManager();
+              setStatus("Category edit saved on this device and queued to synchronize.", "warning");
+            } catch (error) {
+              if (ownerGeneration === studyOwnerGeneration) setStatus(error.message || "Recovery failed. Your edit remains saved on this device.", "error");
+            }
+          }
+        });
+      });
+      row.append(notice, reviewButton);
+    }
     return row;
   }
 
@@ -10877,7 +11169,13 @@
     renderStudyTagsTab();
   }
 
+  function isCategoryOperationCurrent(owner, generation) {
+    return Boolean(owner && owner === authorizedStudyOwnerId && generation === studyOwnerGeneration && hasCurrentStudyOwnerAuthorization());
+  }
+
   async function addCategory() {
+    const owner = authorizedStudyOwnerId, ownerGeneration = studyOwnerGeneration;
+    if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
     const name =
       normalizeName(
         els.newCategoryName.value
@@ -10891,6 +11189,7 @@
     try {
       const userId =
         await getTrustedStudyUserId();
+      if (!isCategoryOperationCurrent(owner, ownerGeneration) || userId !== owner) return;
 
       if (
         userId &&
@@ -10909,6 +11208,7 @@
                   100
               }
             );
+        if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
 
         const category =
           result?.category?.category;
@@ -10941,8 +11241,7 @@
         state.managedCategoryId =
           category.id;
 
-        els.newCategoryName.value =
-          "";
+        if (normalizeName(els.newCategoryName.value) === name) els.newCategoryName.value = "";
 
         renderCategoryDropdown();
         renderCategoryManager();
@@ -10971,6 +11270,7 @@
             })
           }
         );
+      if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
 
       const category =
         result.category;
@@ -10997,7 +11297,7 @@
       state.managedCategoryId =
         category.id;
 
-      els.newCategoryName.value = "";
+      if (normalizeName(els.newCategoryName.value) === name) els.newCategoryName.value = "";
 
       renderCategoryDropdown();
       renderCategoryManager();
@@ -11007,6 +11307,7 @@
         "success"
       );
     } catch (error) {
+      if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
       setStatus(
         error.message,
         "error"
@@ -11062,6 +11363,9 @@
     category,
     rawName
   ) {
+    const ownerGeneration = studyOwnerGeneration;
+    const owner = authorizedStudyOwnerId;
+    if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
     if (!category || !category.id) {
       return;
     }
@@ -11074,6 +11378,7 @@
     try {
       const userId =
         await getTrustedStudyUserId();
+      if (!isCategoryOperationCurrent(owner, ownerGeneration) || userId !== owner) return;
 
       if (
         userId &&
@@ -11092,6 +11397,8 @@
               }
             );
 
+        if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
+
         const updated =
           result?.category?.category;
 
@@ -11100,6 +11407,12 @@
             "The Category was saved locally but could not be displayed."
           );
         }
+
+        const recordIndex = state.categorySyncRecords.findIndex((record) =>
+          String(record?.categoryId || "") === String(updated.id)
+        );
+        if (recordIndex >= 0) state.categorySyncRecords[recordIndex] = result.category;
+        else state.categorySyncRecords.push(result.category);
 
         const index =
           state.categories.findIndex(
@@ -11125,10 +11438,12 @@
         renderStudyList();
 
         setStatus(
-          navigator.onLine
-            ? "Category changes saved on this device and are syncing."
-            : "Category changes saved offline. They will sync when this device reconnects.",
-          "success"
+          result?.recoveryRequired
+            ? "Category edit saved on this device only. Recovery is required before it can synchronize."
+            : navigator.onLine
+              ? "Category changes saved on this device and are syncing."
+              : "Category changes saved offline. They will sync when this device reconnects.",
+          result?.recoveryRequired ? "warning" : "success"
         );
         return;
       }
@@ -11149,6 +11464,7 @@
             })
           }
         );
+      if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
 
       const updated =
         result.category;
@@ -11180,6 +11496,7 @@
         "success"
       );
     } catch (error) {
+      if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
       setStatus(
         error.message,
         "error"
@@ -11235,6 +11552,8 @@
   async function deleteCategory(
     category
   ) {
+    const owner = authorizedStudyOwnerId, ownerGeneration = studyOwnerGeneration;
+    if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
     if (!category || !category.id) {
       return;
     }
@@ -11250,6 +11569,7 @@
     try {
       const userId =
         await getTrustedStudyUserId();
+      if (!isCategoryOperationCurrent(owner, ownerGeneration) || userId !== owner) return;
 
       if (
         userId &&
@@ -11261,6 +11581,7 @@
             userId,
             category.id
           );
+        if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
 
         state.categories =
           state.categories.filter(
@@ -11305,6 +11626,7 @@
           method: "DELETE"
         }
       );
+      if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
 
       state.categories =
         state.categories.filter(
@@ -11357,6 +11679,7 @@
         "success"
       );
     } catch (error) {
+      if (!isCategoryOperationCurrent(owner, ownerGeneration)) return;
       setStatus(
         error.message,
         "error"
@@ -11430,8 +11753,39 @@
   }
   
   function bindEvents() {
+    window.addEventListener("user-offline-db-availability", (event) => {
+      const availability = event.detail?.status;
+      if (!["upgrade-pending", "upgrade-blocked", "incompatible", "unavailable", "write-failed"].includes(availability)) return;
+      if (!state.hasUnsavedChanges || !els.saveState?.parentElement) return;
+      const snapshotOwner = String(state.loadedStudyUserId || "");
+      if (snapshotOwner && hasCurrentStudyOwnerAuthorization()) {
+        const context = String(state.activeStudyId || state.localDraftKey || "new-study");
+        try {
+          const data = { study: collectStudyData(), studyId: state.activeStudyId || "", baseVersion: state.activeStudyVersion,
+            quillDelta: state.quill?.getContents?.() || null };
+          if (window.UserOfflineDB.preserveEmergencySnapshot({ owner: snapshotOwner, editor: "study-desk", context,
+            sequence: studyEmergencySequence, data })) pendingStudyEmergencies.set(JSON.stringify([snapshotOwner, context]), { owner: snapshotOwner, context, sequence: studyEmergencySequence });
+        } catch (error) { console.error("Could not retain the unsaved Study in memory:", error?.name || "Error"); }
+      }
+      setSaveState("Local storage unavailable. Unsaved work is only in this window.");
+      let button = document.getElementById("study-emergency-export");
+      if (!button) {
+        button = document.createElement("button"); button.id = "study-emergency-export";
+        button.type = "button"; button.textContent = "Export current Study";
+        els.saveState.parentElement.appendChild(button);
+      }
+      button.onclick = async () => {
+        const owner = String(state.loadedStudyUserId || ""), generation = studyOwnerGeneration, editorGeneration = state.editorGeneration, editSequence = studyEmergencySequence;
+        try {
+          await window.UserOfflineDB.exportEmergencySnapshot({ owner, editor: "study-desk",
+            authorized: () => Boolean(owner && generation === studyOwnerGeneration && editorGeneration === state.editorGeneration && editSequence === studyEmergencySequence && hasCurrentStudyOwnerAuthorization()),
+            snapshot: () => ({ study: collectStudyData(), quillDelta: state.quill?.getContents?.() || null }) });
+          if (generation === studyOwnerGeneration && hasCurrentStudyOwnerAuthorization()) setSaveState("Export requested. Verify the file before leaving; import is not yet verified.");
+        } catch (error) { if (generation === studyOwnerGeneration && hasCurrentStudyOwnerAuthorization()) setSaveState(error.message || "Export failed. Keep this window open."); }
+      };
+    });
     window.addEventListener("beforeunload", (event) => {
-      if (!state.hasUnsavedChanges) {
+      if (!state.hasUnsavedChanges && !pendingStudyEmergencies.size && !pendingCategoryEmergencies.size) {
         return;
       }
     
