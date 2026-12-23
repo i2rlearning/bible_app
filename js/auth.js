@@ -441,11 +441,13 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function refreshAuthState(
-    clerkUser = lastKnownClerkUser
+    clerkUser = lastKnownClerkUser,
+    expectedGeneration = null
   ) {
     const transition = authTransitionSequence;
     const refreshGeneration = await window.UserData.getAuthorizationGeneration();
-    if (transition !== authTransitionSequence) return;
+    if (transition !== authTransitionSequence ||
+        (expectedGeneration !== null && expectedGeneration !== refreshGeneration)) return;
     if (clerkUser === lastKnownClerkUser && lastKnownClerkUserGeneration !== refreshGeneration) clerkUser = null;
 
     const pendingLogoutUserId =
@@ -631,6 +633,7 @@ document.addEventListener("DOMContentLoaded", () => {
     function () {
       return currentAuthState;
     };
+  window.getClerkInitializationTransition = () => authTransitionSequence;
 
   renderAuthState(
     AUTH_STATE.CHECKING,
@@ -767,7 +770,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   window.applyClerkAuthState =
-    async function (clerkUser) {
+    async function (clerkUser, recoveryContext = null) {
+      if (recoveryContext && recoveryContext.transition !== authTransitionSequence) return;
       authTransitionSequence += 1;
       const transition = authTransitionSequence;
       const candidateOwner = String(clerkUser?.id || "");
@@ -780,7 +784,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!clerkUser) { lastKnownClerkUser = null; lastKnownClerkUserGeneration = null; }
 
       try {
-        await refreshAuthState(clerkUser || null);
+        await refreshAuthState(clerkUser || null, recoveryContext?.generation ?? null);
       } catch (error) {
         invalidateMyNotes();
         throw error;
@@ -1376,117 +1380,103 @@ function getClerkFrontendDomainFromKey(publishableKey) {
   return atob(publishableKey.split("_")[2]).slice(0, -1);
 }
 
-function loadScriptOnce(id, src, attributes = {}) {
-  return new Promise((resolve, reject) => {
-    const existing = document.getElementById(id);
+const clerkScriptLoads = new Map();
+let clerkInitialization = null;
+let clerkInitialized = false;
+let clerkInitializationFailed = false;
+let clerkListenerAttached = false;
+let clerkRecoveryRequested = false;
 
-    if (existing) {
+function loadScriptOnce(id, src, attributes = {}) {
+  if (clerkScriptLoads.has(id)) return clerkScriptLoads.get(id);
+  const promise = new Promise((resolve, reject) => {
+    const existing = document.getElementById(id);
+    if (existing?.dataset.clerkLoaded === "true") {
       resolve();
       return;
     }
-
+    if (existing) {
+      reject(new Error(`Clerk script state is unknown: ${id}`));
+      return;
+    }
     const script = document.createElement("script");
     script.id = id;
     script.src = src;
     script.async = true;
-
-    Object.entries(attributes).forEach(([key, value]) => {
-      script.setAttribute(key, value);
-    });
-
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`Failed to load script: ${src}`));
-
+    Object.entries(attributes).forEach(([key, value]) => script.setAttribute(key, value));
+    script.onload = () => { script.dataset.clerkLoaded = "true"; resolve(); };
+    script.onerror = () => { script.remove(); reject(new Error(`Failed to load script: ${src}`)); };
     document.head.appendChild(script);
   });
+  clerkScriptLoads.set(id, promise);
+  promise.catch(() => { if (clerkScriptLoads.get(id) === promise) clerkScriptLoads.delete(id); });
+  return promise;
 }
 
-window.addEventListener("load", async () => {
-  console.log("Window fully loaded. Loading Clerk with UI...");
-
-  try {
-    const clerkDomain = getClerkFrontendDomainFromKey(CLERK_PUBLISHABLE_KEY);
-
-    await loadScriptOnce(
-      "clerk-ui-script",
-      `https://${clerkDomain}/npm/@clerk/ui@1/dist/ui.browser.js`,
-      {
-        crossorigin: "anonymous"
+function initializeClerk() {
+  if (clerkInitialized) return Promise.resolve();
+  if (clerkInitialization) return clerkInitialization;
+  const transition = window.getClerkInitializationTransition();
+  clerkInitialization = (async () => {
+    let generation = null;
+    try {
+      generation = await window.UserData.getAuthorizationGeneration();
+      const clerkDomain = getClerkFrontendDomainFromKey(CLERK_PUBLISHABLE_KEY);
+      await loadScriptOnce("clerk-ui-script", `https://${clerkDomain}/npm/@clerk/ui@1/dist/ui.browser.js`, { crossorigin: "anonymous" });
+      await loadScriptOnce("clerk-browser-script", "https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js", { "data-clerk-publishable-key": CLERK_PUBLISHABLE_KEY });
+      const clerkObj = window.Clerk || window.clerk;
+      if (!clerkObj) throw new Error("Clerk object was not found on the window.");
+      await clerkObj.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
+      if (!clerkListenerAttached) {
+        clerkObj.addListener(({ user }) => {
+          void window.applyClerkAuthState(user || null).catch(error => console.warn("Could not apply Clerk authentication state:", error));
+        });
+        clerkListenerAttached = true;
       }
-    );
-
-    await loadScriptOnce(
-      "clerk-browser-script",
-      "https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js",
-      {
-        "data-clerk-publishable-key": CLERK_PUBLISHABLE_KEY
+      clerkInitialized = true;
+      clerkInitializationFailed = false;
+      window.AppShell?.clearDegraded?.("auth");
+      if (transition !== window.getClerkInitializationTransition() ||
+          generation !== await window.UserData.getAuthorizationGeneration()) return;
+      try {
+        await window.applyClerkAuthState(clerkObj.user || null, { transition, generation });
+      } catch (error) {
+        console.warn("Could not apply Clerk authentication state:", error);
       }
-    );
-
-    const clerkObj = window.Clerk || window.clerk;
-
-    if (!clerkObj) {
-      console.error("Clerk object was not found on the window.");
+    } catch (error) {
+      clerkInitializationFailed = true;
       window.AppShell?.markDegraded?.("auth");
-      return;
+      console.error("Failed to initialize Clerk:", error);
+      try {
+        if (generation !== null && transition === window.getClerkInitializationTransition() &&
+            generation === await window.UserData.getAuthorizationGeneration()) {
+          await window.applyClerkAuthState(null, { transition, generation });
+        }
+      } catch (authError) { console.warn("Could not refresh authentication state:", authError); }
     }
+  })().finally(() => {
+    clerkInitialization = null;
+    const retry = clerkRecoveryRequested && clerkInitializationFailed && navigator.onLine !== false;
+    clerkRecoveryRequested = false;
+    if (retry) void initializeClerk();
+  });
+  return clerkInitialization;
+}
 
-    await clerkObj.load({
-      ui: {
-        ClerkUI: window.__internal_ClerkUICtor
-      }
-    });
+function requestClerkRecovery() {
+  if (clerkInitialization) clerkRecoveryRequested = true;
+  else if (clerkInitializationFailed) void initializeClerk();
+}
 
-    window.AppShell?.clearDegraded?.("auth");
-
-    console.log("Clerk loaded with UI components.");
-    console.log("Clerk user:", clerkObj.user);
-    console.log("Clerk session:", clerkObj.session);
-
-    clerkObj.addListener(({ user }) => {
-      console.log("Clerk auth state changed. User:", user);
-
-      if (
-        typeof window.applyClerkAuthState ===
-        "function"
-      ) {
-        window.applyClerkAuthState(
-          user || null
-        );
-      } else if (
-        typeof window.updateAuthUI ===
-        "function"
-      ) {
-        window.updateAuthUI(
-          user || null
-        );
-      }
-    });
-
-    if (
-      typeof window.applyClerkAuthState ===
-      "function"
-    ) {
-      await window.applyClerkAuthState(
-        clerkObj.user || null
-      );
-    } else if (
-      typeof window.updateAuthUI ===
-      "function"
-    ) {
-      window.updateAuthUI(
-        clerkObj.user || null
-      );
-    }
-  } catch (error) {
-    window.AppShell?.markDegraded?.("auth");
-    console.error("Failed to initialize Clerk:", error);
-
-    if (
-      typeof window.updateAuthUI ===
-      "function"
-    ) {
-      window.updateAuthUI(null);
-    }
-  }
+let clerkConnectivityAvailable = navigator.onLine !== false && window.AppShell?.getState?.().appReachable !== false;
+window.addEventListener("online", () => {
+  requestClerkRecovery();
 });
+window.addEventListener("app-connectivity-changed", (event) => {
+  const state = event.detail || {};
+  const available = navigator.onLine !== false && state.browserOnline !== false && state.appReachable === true;
+  const recovered = available && !clerkConnectivityAvailable;
+  clerkConnectivityAvailable = available;
+  if (recovered) requestClerkRecovery();
+});
+window.addEventListener("load", () => { void initializeClerk(); });
