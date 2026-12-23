@@ -6,6 +6,7 @@
 -->
 <html lang="en">
 <head>
+    <script>window.__appShellStartupInteraction={observed:false};['pointerdown','keydown','input'].forEach(type=>addEventListener(type,event=>{if(event.isTrusted)window.__appShellStartupInteraction.observed=true},true));</script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link href="css/menu.css" rel="stylesheet" />
@@ -231,7 +232,9 @@
 
     <main class="container">
 
-      <div id="bible-mini-toolbar" aria-label="Bible annotation toolbar">
+      <p id="app-shell-readiness" role="status">Getting the app ready. Editing is temporarily unavailable.</p>
+
+      <div id="bible-mini-toolbar" aria-label="Bible annotation toolbar" inert>
 
         <!-- Desktop mini toolbar -->
         <div class="desktop-mini-toolbar" aria-label="Desktop annotation toolbar">
@@ -815,9 +818,9 @@
 
     </main>   
 
-    <script src="js/app-shell.js?v=20260928-startup-1"></script>
-    <script src="js/user-offline-db.js?v=20261004-phase4-step6-1"></script>
-    <script src="js/user-data.js?v=20261004-logout-metadata-fix-1"></script>
+    <script src="js/app-shell.js?v=phase6-1-20261223"></script>
+    <script src="js/user-offline-db.js?v=phase6-1-20261223"></script>
+    <script src="js/user-data.js?v=phase6-1-20261223"></script>
     <script src="js/my_key.js"></script>
     <script src="js/bible-offline-db.js?v=20260927-phase2b"></script>
     <script src="js/bible-data.js?v=20260928-connectivity-1"></script>
@@ -825,7 +828,7 @@
     <script src="js/bible-version-visibility.js"></script>
     <script src="js/menu.js"></script>
     <script src="js/app-conflict-dialog.js?v=20260925-phase1d1"></script>
-    <script src="js/auth.js?v=20261004-offline-trusted-navigation-1"></script>
+    <script src="js/auth.js?v=phase6-1-20261223"></script>
     
     <script src="https://cdn.scripture.api.bible/fums/fumsv2.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/quill@2.0.3/dist/quill.js"></script>
@@ -839,7 +842,7 @@
     <script src="js/verses.js?v=20260927-phase2a" defer></script>
     <script src="js/scripture-reference-popup.js?v=20260928-reference-popup-1" defer></script>
     <script src="js/anchored-annotations.js"></script>
-    <script type="module" src="js/editor.js?v=20261004-mini-logout-clear-1"></script>
+    <script type="module" src="js/editor.js?v=phase6-1-20261223"></script>
     <script src="js/study-actions.js"></script>
     <script src="js/scripture-keywords.js?v=20260926-phase1d5"></script>
    

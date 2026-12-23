@@ -8,6 +8,7 @@
 -->
 <html lang="en">
   <head>
+    <script>window.__appShellStartupInteraction={observed:false};['pointerdown','keydown','input'].forEach(type=>addEventListener(type,event=>{if(event.isTrusted)window.__appShellStartupInteraction.observed=true},true));</script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
@@ -100,7 +101,8 @@
           <p>Your studies, categories, keywords, and notes are private and saved to your account.</p>
         </section>
 
-        <div id="study-app" class="study-app" hidden>
+        <p id="app-shell-readiness" role="status">Getting the app ready. Editing is temporarily unavailable.</p>
+        <div id="study-app" class="study-app" hidden inert>
           <aside class="study-list-panel" aria-label="Saved studies">
             <div class="study-list-header">
               <h2>My Studies</h2>
@@ -391,15 +393,15 @@
 
     <script src="https://cdn.jsdelivr.net/npm/quill@2.0.3/dist/quill.js"></script>
 
-    <script src="js/app-shell.js?v=20260928-startup-1"></script>
-    <script src="js/user-offline-db.js?v=20261116-phase5-1"></script>
-    <script src="js/user-data.js?v=20261116-phase5-1"></script>
+    <script src="js/app-shell.js?v=phase6-1-20261223"></script>
+    <script src="js/user-offline-db.js?v=phase6-1-20261223"></script>
+    <script src="js/user-data.js?v=phase6-1-20261223"></script>
     <script src="js/my_key.js"></script>
     <script src="js/bible-offline-db.js?v=20260927-phase2b"></script>
     <script src="js/bible-data.js?v=20260928-connectivity-1"></script>
     <script src="js/connectivity-status.js?v=20260928-startup-1"></script>
     <script src="js/app-conflict-dialog.js?v=20260925-phase1d1"></script>
-    <script src="js/auth.js?v=20261005-auth-button-stable-1"></script>
+    <script src="js/auth.js?v=phase6-1-20261223"></script>
     <script src="js/bible-version-visibility.js"></script>
     <script src="js/bible-language.js"></script>
     <script src="js/bible-selector.js?v=20260928-connectivity-1"></script>
@@ -408,6 +410,6 @@
     <script src="js/passage-picker.js"></script>
     <script src="js/ui-fit-controller.js"></script>
     
-    <script src="js/study-desk.js?v=20261116-phase5-1"></script>
+    <script src="js/study-desk.js?v=phase6-1-20261223"></script>
   </body>
 </html>

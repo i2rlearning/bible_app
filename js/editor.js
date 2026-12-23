@@ -418,8 +418,9 @@ let quillEditorReady = false;
 let miniEditorReady = false;
 
 function updateEditorReadiness() {
-  const notesReady = editorToolsUnlocked && quillEditorReady;
-  const annotationsReady = editorToolsUnlocked && miniEditorReady;
+  const shellReady = window.AppShell?.isReady() === true;
+  const notesReady = shellReady && editorToolsUnlocked && quillEditorReady;
+  const annotationsReady = shellReady && editorToolsUnlocked && miniEditorReady;
   quill.enable(notesReady);
   const toolbar = document.querySelector(".ql-toolbar");
   if (toolbar) toolbar.inert = !notesReady;
@@ -431,6 +432,8 @@ function updateEditorReadiness() {
     setEditorSaveStatus("");
   }
 }
+
+window.addEventListener("app-shell-readiness-changed", updateEditorReadiness);
 
 function lockEditorTools() {
   editorToolsUnlocked = false;
