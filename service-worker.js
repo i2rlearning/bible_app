@@ -9,7 +9,7 @@
  */
 
 const CACHE_PREFIX = "bible-app-shell-";
-const RELEASE_ID = "phase6-1-20261223";
+const RELEASE_ID = "phase6-1-20261223-auth-recovery";
 const CACHE_NAME = `${CACHE_PREFIX}${RELEASE_ID}`;
 const NETWORK_TIMEOUT_MS = 4500;
 
@@ -28,26 +28,8 @@ self.addEventListener("message", (event) => {
   })());
 });
 
-// Controlled v12 cutover only: preserve unsaved work, close all prior application
-// tabs, and open /phase6-1-cutover-20261223.html online. Client counting is an additional check,
-// not an atomic guarantee against another tab opening during the transition.
-// Remove this handler in the next release; changing RELEASE_ID also disables it.
-// Ordinary updates wait for existing clients. Server APIs, database formats, and
-// release assets must remain compatible with any still-running older release.
-self.addEventListener("message", (event) => {
-  if (RELEASE_ID !== "phase6-1-20261223" || event.data?.type !== "app-shell-controlled-v12-cutover" ||
-      event.data.release !== RELEASE_ID || !event.source?.id || !event.ports?.[0]) return;
-  event.waitUntil((async () => {
-    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const client = windows.find(item => item.id === event.source.id);
-    const path = client ? new URL(client.url).pathname : "";
-    const allowedPage = path === "/phase6-1-cutover-20261223.html";
-    const allowed = windows.length === 1 && Boolean(client) && allowedPage &&
-      await caches.has(`${CACHE_PREFIX}v12`) && await hasVerifiedShell();
-    if (allowed) await self.skipWaiting();
-    event.ports[0].postMessage({ accepted: allowed });
-  })());
-});
+// Ordinary updates wait for existing clients. Server APIs, database formats,
+// and release assets must remain compatible with still-running older releases.
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
@@ -59,7 +41,6 @@ self.addEventListener("activate", (event) => {
 
 const APP_PAGES = [
   "/index.html",
-  "/phase6-1-cutover-20261223.html",
   "/verse.html",
   "/search.html",
   "/study-desk.html",
@@ -136,14 +117,11 @@ const SHELL_ASSETS = [
 // Give each release a new RELEASE_ID, update the shell's expected release and the versioned HTML references.
 // Add new manifest paths with 64 zeroes, then regenerate every hash in one step:
 // node -e 'const f=require("fs"),c=require("crypto"),p="service-worker.js",s=f.readFileSync(p,"utf8");f.writeFileSync(p,s.replace(/(\x27(\/[^\x27]+)\x27: \x27)[0-9a-f]{64}(\x27)/g,(_,a,n,z)=>a+c.createHash("sha256").update(f.readFileSync("."+n,"utf8").replace(/\r\n/g,"\n")).digest("hex")+z))'
-// For the v12 cutover, preserve unsaved work and close its application tabs before
-// deployment. Open /phase6-1-cutover-20261223.html online before normal use.
 const RELEASE_ASSET_HASHES = Object.freeze({
-  '/index.html': '546e94b52055ac512302ecd40140e12efcd99998259c5f2983cc60e2e70b4689',
-  '/phase6-1-cutover-20261223.html': 'd9777196bc8ee3a4b57b5064a45737fa98e50502e2cb9de0a9dd9e7782502351',
-  '/verse.html': 'ae2b3c9bf769d749f0ac1f3469057c52846bd9b464b03d506c254b09ccdfcfae',
-  '/search.html': 'e2703ffbb25a2c7555b54c737279ac774690a86b1c1d43eba52d9b52cd973605',
-  '/study-desk.html': 'b72cb0ad4846bd1719c4b398328797dc12e19cceb63ad5dac8a6432f4d54effe',
+  '/index.html': '58f059c718e7a8c039554f73a6c6348b6ff067b33f90e1998e9386a9421459b9',
+  '/verse.html': '74435064d5ec9632325d2b01a641ad456b61b8f173a8cc62b0be6f8287e4e7b2',
+  '/search.html': '803c1be5cd1ea3dde4001aa33c28fe01edaac55b1f2a1fb68f649b20551b6430',
+  '/study-desk.html': '41a2f6d5f7dee23a62b377a5d54777be59f1ca768c0df8b7be6d92c94da3db2e',
   '/copyright.html': '38dfcd33f1383dcd28a3907c1024dfd29a592eb2b5be710a831bc74caef86243',
   '/css/anchored-annotations.css': 'd457ce9196436dcf4a442cfdf00e59859b6eddce39cf96e3c19c146b006f6c67',
   '/css/app-conflict-dialog.css': '16f2c1ade1c9078ef9504c63d04bab874dd549fdfadcb73458dc9daefb4ea828',
@@ -167,8 +145,8 @@ const RELEASE_ASSET_HASHES = Object.freeze({
   '/css/verse-of-day.css': 'cb7d8b48f01007b932f59cbb9a7ebd38bbfbe6e15e39f454fb842e7e148339ed',
   '/js/anchored-annotations.js': 'a75fa79f99b99dc243f7f4c1d372980cccc5d98c1745726499407269c15d2cc0',
   '/js/app-conflict-dialog.js': '653000695727540c8ea6450fdb46ddf4aec910cf69aad4b28cab429d233ecbfe',
-  '/js/app-shell.js': '642a4a24b550e8424294c48dab69265ca72c76bc77c8be7368cce1b018e6e765',
-  '/js/auth.js': '2f9a7e2d136a9d1b061f3855616526031b0a4fbd9afd123a98d6da65ad4d83bb',
+  '/js/app-shell.js': 'fac514985cf6c3edc2ccaf5060b47651743003f4adb760aaf0612554100b42ba',
+  '/js/auth.js': 'b8296f06925daa7e5dd4b98a74d1c5fb6f9514c4f71429b6e75b23e15fa7a922',
   '/js/bible-data.js': '935d702a37b656fb54bb1b1009f39b01eb2e69cb295548df3b2702897aedb96c',
   '/js/bible-download-manager.js': 'a9be41d668683fab0bc577dbcaeb39f7b939bd8a5b327683cbcd5bb3bda8982a',
   '/js/bible-language.js': '2eeb2f6845589d01bfcf822432ffaaccb88279cae0c6deac39f5f60c493f9564',

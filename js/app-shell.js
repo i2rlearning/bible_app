@@ -12,7 +12,7 @@ window.AppShell = (() => {
   const CONTROL_RECOVERY_KEY = "appShellControlRecoveryAttempted";
   const CONTROL_WAIT_MS = 1400;
   const STARTUP_PROBE_DELAY_MS = 300;
-  const EXPECTED_RELEASE = "phase6-1-20261223";
+  const EXPECTED_RELEASE = "phase6-1-20261223-auth-recovery";
   const initialController = navigator.serviceWorker?.controller || null;
   let shellReady = false;
   let startupAttempt = null;
