@@ -58,15 +58,32 @@ window.UserData = (() => {
   const verifiedRemoteResponses = new WeakMap();
   const verifiedIdentityResponses = new WeakSet();
   const identityVerificationPromises = new Map();
+  const serverAuthenticationProbes = new Map();
+  let serverAuthenticationProbeEpoch = 0;
+  function invalidateServerAuthenticationProbes() {
+    serverAuthenticationProbeEpoch += 1;
+    serverAuthenticationProbes.clear();
+  }
+  window.addEventListener("offline", invalidateServerAuthenticationProbes);
+  window.addEventListener("app-connectivity-changed", (event) => {
+    const state = event.detail || {};
+    if (state.browserOnline === false || state.appReachable === false || state.connectionIssue === true) {
+      invalidateServerAuthenticationProbes();
+    }
+  });
   function noteEmergencyOwnerTransition(owner) {
     owner = String(owner || "");
     if (owner !== observedStudyOwner) {
+      invalidateServerAuthenticationProbes();
       observedStudyOwner = owner;
       studyIdentityGeneration += 1;
     }
   }
   window.addEventListener("auth-state-changed", (event) => {
     const detail = event.detail || {};
+    if (detail.logoutPending === true || detail.signedIn !== true || detail.state === "checking") {
+      invalidateServerAuthenticationProbes();
+    }
     const owner = detail.signedIn === true && detail.logoutPending !== true
       ? String(detail.userId || getLiveAuthenticatedUserId() || "") : "";
     noteEmergencyOwnerTransition(owner);
@@ -294,48 +311,55 @@ window.UserData = (() => {
   async function serverConfirmsAuthenticatedUser(expectedUserId) {
     const normalizedUserId = String(expectedUserId || "");
 
-    if (!normalizedUserId || !canTryServer()) {
+    if (!normalizedUserId || !canTryServer() || getLiveAuthenticatedUserId() !== normalizedUserId) {
       return false;
     }
 
     try {
-      /*
-       * Browser connectivity can recover slightly before Clerk's server-side
-       * session is ready again. Confirm the protected API session before
-       * sending queued private mutations so they are never mistaken for an
-       * unauthenticated navigation request.
-       */
-      const statusResponse = await fetch("/api/auth-status", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store"
-      });
-
-      if (!statusResponse.ok) {
-        return false;
+      const db = requireUserOfflineDB();
+      const epoch = serverAuthenticationProbeEpoch;
+      const identityGeneration = studyIdentityGeneration;
+      const generation = await db.getAuthorizationGeneration();
+      const isCurrent = async () => {
+        if (epoch !== serverAuthenticationProbeEpoch || identityGeneration !== studyIdentityGeneration ||
+            getLiveAuthenticatedUserId() !== normalizedUserId || !canTryServer()) return false;
+        const state = String(window.getCurrentAuthUIState?.() || "");
+        if (["checking", "logout-pending", "signed-out-online", "signed-out-offline"].includes(state)) return false;
+        const context = await db.getAuthorizationContext(normalizedUserId);
+        const currentGeneration = await db.getAuthorizationGeneration();
+        return epoch === serverAuthenticationProbeEpoch && identityGeneration === studyIdentityGeneration &&
+          getLiveAuthenticatedUserId() === normalizedUserId && canTryServer() &&
+          !["checking", "logout-pending", "signed-out-online", "signed-out-offline"].includes(String(window.getCurrentAuthUIState?.() || "")) &&
+          context.generation === generation && context.activeOwner === normalizedUserId &&
+          !context.pending && context.profile?.pendingRemoteLogout !== true &&
+          generation === currentGeneration;
+      };
+      if (!await isCurrent()) return false;
+      const key = JSON.stringify([normalizedUserId, generation, identityGeneration, epoch]);
+      let probe = serverAuthenticationProbes.get(key);
+      if (!probe) {
+        probe = (async () => {
+          // Connectivity may return before the server-side session is ready.
+          const statusResponse = await fetch("/api/auth-status", {
+            method: "GET", credentials: "include", cache: "no-store"
+          });
+          if (!statusResponse.ok) return false;
+          const status = await readJsonSafely(statusResponse);
+          if (status?.signedIn !== true || !await isCurrent()) return false;
+          const meResponse = await fetch("/api/me", {
+            method: "GET", credentials: "include", cache: "no-store"
+          });
+          if (!meResponse.ok || meResponse.redirected) return false;
+          const me = await readJsonSafely(meResponse);
+          return String(me?.user?.id || "") === normalizedUserId;
+        })();
+        serverAuthenticationProbes.set(key, probe);
+        probe.finally(() => {
+          if (serverAuthenticationProbes.get(key) === probe) serverAuthenticationProbes.delete(key);
+        }).catch(() => {});
       }
-
-      const status = await readJsonSafely(statusResponse);
-
-      if (status?.signedIn !== true) {
-        return false;
-      }
-
-      const meResponse = await fetch("/api/me", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store"
-      });
-
-      if (!meResponse.ok || meResponse.redirected) {
-        return false;
-      }
-
-      const me = await readJsonSafely(meResponse);
-
-      return (
-        String(me?.user?.id || "") === normalizedUserId
-      );
+      const confirmed = await probe;
+      return confirmed && await isCurrent();
     } catch (_error) {
       return false;
     }
@@ -343,13 +367,30 @@ window.UserData = (() => {
 
   async function waitForServerAuthenticatedUser(expectedUserId) {
     const retryDelays = [0, 300, 600, 900, 1200, 1600];
+    const epoch = serverAuthenticationProbeEpoch;
+    const identityGeneration = studyIdentityGeneration;
+    let authorizationGeneration;
+    try {
+      authorizationGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+    } catch (_error) {
+      return false;
+    }
 
     for (const delayMs of retryDelays) {
       if (delayMs > 0) {
         await wait(delayMs);
       }
 
-      if (!canTryServer()) {
+      let currentGeneration;
+      try {
+        currentGeneration = await requireUserOfflineDB().getAuthorizationGeneration();
+      } catch (_error) {
+        return false;
+      }
+      if (!canTryServer() || epoch !== serverAuthenticationProbeEpoch ||
+          identityGeneration !== studyIdentityGeneration ||
+          getLiveAuthenticatedUserId() !== String(expectedUserId || "") ||
+          authorizationGeneration !== currentGeneration) {
         return false;
       }
 
@@ -367,6 +408,7 @@ window.UserData = (() => {
 
 
   async function markLogoutPending(userId = "") {
+    invalidateServerAuthenticationProbes();
     const db = requireUserOfflineDB();
     const requestedUserId = String(
       userId ||
@@ -383,6 +425,7 @@ window.UserData = (() => {
   }
 
   async function markVerifiedOfflineLogoutPending() {
+    invalidateServerAuthenticationProbes();
     const db = requireUserOfflineDB();
     const generation = await db.getAuthorizationGeneration();
     const owner = await getLastVerifiedUserId();
